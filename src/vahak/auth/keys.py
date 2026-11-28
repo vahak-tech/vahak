@@ -1,0 +1,66 @@
+"""The master key and the purpose keys derived from it with HKDF.
+
+The key lives outside the database, so a leaked database alone cannot be used to
+guess pairing codes.
+"""
+
+import base64
+import hashlib
+import hmac
+import os
+import secrets
+from pathlib import Path
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
+
+
+def _derive(master: bytes, purpose: str) -> bytes:
+    return HKDF(
+        algorithm=hashes.SHA256(), length=32, salt=None, info=f"vahak/{purpose}".encode()
+    ).derive(master)
+
+
+class Keys:
+    def __init__(self, master: bytes) -> None:
+        if len(master) < 32:
+            raise ValueError("the master key must be at least 32 bytes")
+        self._pairing = _derive(master, "pairing-code")
+        self._csrf = _derive(master, "csrf")
+
+    def pairing_code_hash(self, code: str) -> str:
+        return hmac.new(self._pairing, code.encode(), hashlib.sha256).hexdigest()
+
+    def csrf_token(self, session_token: str) -> str:
+        """Bound to one session, so no extra column is needed."""
+        return hmac.new(self._csrf, session_token.encode(), hashlib.sha256).hexdigest()
+
+
+def sha256_hex(value: str) -> str:
+    """For 256-bit random values (session ids, device tokens), where a fast hash is enough."""
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _decode(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text.strip())
+
+
+def load_master_key(path: Path) -> bytes:
+    """VAHAK_SECRET_KEY wins; otherwise the file written by ``vahak migrate``."""
+    value = os.environ.get("VAHAK_SECRET_KEY")
+    if value:
+        return _decode(value)
+    if not path.exists():
+        raise RuntimeError("No master key. Run `vahak migrate` or set VAHAK_SECRET_KEY.")
+    return _decode(path.read_text())
+
+
+def ensure_master_key(path: Path) -> bool:
+    """Create the key file, readable only by this user. True if it was created."""
+    if os.environ.get("VAHAK_SECRET_KEY") or path.exists():
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w") as handle:
+        handle.write(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode() + "\n")
+    return True
