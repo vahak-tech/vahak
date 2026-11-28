@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vahak"
+version = "0.1.0"
+description = "Vahak: coordination and management for distributed scraping"
+requires-python = ">=3.10"
+license = { file = "LICENSE" }
+dependencies = [
+    "vahak-protocol>=0.1,<0.2",
+    "fastapi>=0.110.0",
+    "uvicorn>=0.28.0",
+    "sse-starlette>=2.1.0",
+    "sqlalchemy[asyncio]>=2.0.0",
+    "aiosqlite>=0.20.0",
+    "alembic>=1.13.0",
+    "argon2-cffi>=23.1",
+    "cryptography>=42",
+    "typer>=0.12",
+    "uuid6>=2024.1.12",
+]
+
+[project.optional-dependencies]
+local-worker = ["vahan>=0.1,<0.2"]
+
+[dependency-groups]
+dev = [
+    "vahan>=0.1,<0.2",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.23",
+    "ruff>=0.5",
+    "pip-audit>=2.7",
+]
+
+[project.scripts]
+vahak = "vahak.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vahak"]
+# The dashboard is build output that git ignores, and it must ship in the wheel.
+artifacts = ["src/vahak/dashboard/static/**"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["tests/server", "tests/e2e"]
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests/server", "tests/e2e"]
+addopts = "--import-mode=importlib"
+markers = [
+    "real_bundles: do not stub a bundle onto sources that have none",
+    "podman: needs a working Podman and the runtime image",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+# Generated migrations keep long literal lists.
+per-file-ignores = { "src/vahak/migrations/versions/*" = ["E501"] }
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["UP042", "B008"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]
+known-first-party = ["vahak", "vahan", "vahak_protocol"]

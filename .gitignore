@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+.venv/
+dist/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+node_modules/
+dashboard/.astro/
+src/vahak/dashboard/static/
+*.db
+*.db-wal
+*.db-shm
+vahak-data/
+*.key
+.env
