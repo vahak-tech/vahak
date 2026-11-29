@@ -1,0 +1,199 @@
+"""Two organisations on one managed-mode server: neither can see or touch the other."""
+
+import json
+from dataclasses import replace
+
+import pytest
+from server_helpers import PASSWORD, V1, FakeVahan, client_for, identity, sign_in
+
+from vahak.api import admin as admin_api
+from vahak.app import create_app
+from vahak.auth.passwords import hash_password
+from vahak.models import Org, User
+
+MARK = "orgasecret"
+
+
+async def pair(app, boss, name, ip):
+    code = (await boss.post("/api/pairing-codes", json={"device_name": name})).json()["code"]
+    client = client_for(app, ip, headers=V1)
+    done = (await client.post("/v1/pairing/complete", json={"code": code, **identity(name)})).json()
+    client.headers["Authorization"] = f"Bearer {done['token']}"
+    return FakeVahan(client, done["device_id"], done["token"])
+
+
+@pytest.fixture
+async def two_orgs(config):
+    app = create_app(replace(config, mode="managed"))
+    state = app.state.vahak
+    async with state.db.write() as session:
+        for letter in ("a", "b"):
+            org = Org(name=letter)
+            session.add(org)
+            await session.flush()
+            session.add(
+                User(
+                    org_id=org.id,
+                    email=f"{letter}@example.test",
+                    password_hash=hash_password(PASSWORD),
+                )
+            )
+    async with client_for(app, "198.51.100.1") as a, client_for(app, "198.51.100.2") as b:
+        await sign_in(a, email="a@example.test")
+        await sign_in(b, email="b@example.test")
+        yield app, a, b
+    await state.db.dispose()
+
+
+async def populate(app, boss):
+    """One of everything, belonging to org A."""
+    vahan = await pair(app, boss, f"{MARK}-device", "203.0.113.1")
+    source = (
+        await boss.post(
+            "/api/sources", json={"name": MARK, "base_url": f"https://{MARK}.example.com"}
+        )
+    ).json()
+    source = (
+        await boss.put(
+            f"/api/sources/{source['id']}/rate-limits",
+            json={
+                "scope": "host",
+                "name": f"{MARK}.example.com",
+                "min_interval_ms": 0,
+                "max_concurrency": 1,
+            },
+        )
+    ).json()
+    job = (
+        await boss.post(
+            "/api/jobs",
+            json={
+                "source_id": source["id"],
+                "urls": [f"https://{MARK}.example.com/1", f"https://{MARK}.example.com/2"],
+            },
+        )
+    ).json()
+    grant = (await vahan.next()).json()
+    code = (await boss.post("/api/pairing-codes", json={"device_name": f"{MARK}-spare"})).json()
+    await boss.post(f"/api/devices/{vahan.device_id}/pause")
+    state = app.state.vahak
+    from sqlalchemy import select
+
+    from vahak.models import DeviceCommand
+
+    async with state.db.read() as session:
+        command = await session.scalar(select(DeviceCommand))
+    async with client_for(app, "203.0.113.3", headers=V1) as owner:
+        await owner.post("/v1/pairing/requests", json=identity("asks"))
+    detail = (await boss.get(f"/api/jobs/{job['id']}")).json()
+    ids = {
+        "code_id": code["id"],
+        "device_id": vahan.device_id,
+        "source_id": source["id"],
+        "rule_id": source["rate_rules"][0]["id"],
+        "job_id": job["id"],
+        "target_id": detail["targets"][0]["id"],
+        "request_id": code["device_id"],
+    }
+    return vahan, ids, grant, str(command.id)
+
+
+VALID_BODIES = {
+    "/api/pairing-codes": {"device_name": "x"},
+    "/api/sources/{source_id}": {"name": "taken"},
+    "/api/sources/{source_id}/rate-limits": {
+        "scope": "host",
+        "name": "x.example.com",
+        "min_interval_ms": 1,
+        "max_concurrency": 1,
+    },
+    "/api/jobs/{job_id}/targets": {"urls": ["https://x.example.com/"]},
+}
+
+
+async def test_the_other_org_gets_404_on_every_route_with_an_id(two_orgs):
+    app, a, b = two_orgs
+    vahan, ids, *_ = await populate(app, a)
+    tried = 0
+    for route in admin_api.router.routes:
+        if "{" not in route.path:
+            continue
+        path = route.path
+        for name, value in ids.items():
+            path = path.replace("{" + name + "}", value)
+        assert "{" not in path, route.path
+        for method in route.methods:
+            response = await b.request(method, path, json=VALID_BODIES.get(route.path, {}))
+            assert response.status_code == 404, (method, route.path, response.text)
+            tried += 1
+    assert tried > 15
+    assert (await b.get(f"/api/pages?job_id={ids['job_id']}")).status_code == 404
+    made = await b.post(
+        "/api/jobs", json={"source_id": ids["source_id"], "urls": ["https://x.example.com/"]}
+    )
+    assert made.status_code == 404
+    await vahan.client.aclose()
+
+
+async def test_the_other_orgs_lists_show_nothing(two_orgs):
+    app, a, b = two_orgs
+    vahan, ids, grant, _ = await populate(app, a)
+    await vahan.result(grant["attempt"]["id"], status="failed", http_status=429, retry_after_s=60)
+    listed = [
+        "/api/pairing-codes",
+        "/api/pairing-requests",
+        "/api/devices",
+        "/api/sources",
+        "/api/jobs",
+        "/api/rate-state",
+        "/api/trail",
+    ]
+    for path in listed:
+        text = (await b.get(path)).text
+        assert MARK not in text, path
+        for value in ids.values():
+            assert value not in text, path
+    unblock = await b.post(
+        "/api/rate-state/unblock",
+        json={"host": f"{MARK}.example.com", "egress_ip": "203.0.113.1"},
+    )
+    assert unblock.status_code == 404
+    # The owner request was filed with no org in managed mode, which has no request address yet.
+    assert json.loads((await a.get("/api/pairing-requests")).text) == {"requests": []}
+    await vahan.client.aclose()
+
+
+async def test_another_orgs_device_cannot_touch_attempts_commands_or_jobs(two_orgs):
+    app, a, b = two_orgs
+    vahan, ids, grant, command_id = await populate(app, a)
+    outsider = await pair(app, b, "outsider", "203.0.113.200")
+    assert (await outsider.result(grant["attempt"]["id"])).status_code == 404
+    ack = await outsider.client.post(f"/v1/commands/{command_id}/ack", json={"status": "completed"})
+    assert ack.status_code == 404
+    assert (await outsider.next(job_id=ids["job_id"])).status_code == 404
+    # With A's endpoint still pending, B's device is offered nothing.
+    await vahan.result(grant["attempt"]["id"])
+    assert (await outsider.next()).status_code == 204
+    beat = await outsider.heartbeat(active_attempt_id=grant["attempt"]["id"])
+    assert beat.status_code == 200
+    await outsider.client.aclose()
+    await vahan.client.aclose()
+
+
+async def test_the_database_refuses_a_cross_org_reference(two_orgs):
+    from sqlalchemy import select
+    from sqlalchemy.exc import IntegrityError
+
+    from vahak.models import Job, Source
+
+    app, a, _ = two_orgs
+    source = (
+        await a.post("/api/sources", json={"name": "s", "base_url": "https://example.com"})
+    ).json()
+    state = app.state.vahak
+    with pytest.raises(IntegrityError):
+        async with state.db.write() as session:
+            other = await session.scalar(select(Org).where(Org.name == "b"))
+            mine = await session.scalar(select(Source))
+            assert str(mine.id) == source["id"]
+            session.add(Job(org_id=other.id, source_id=mine.id))

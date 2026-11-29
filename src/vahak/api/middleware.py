@@ -1,0 +1,80 @@
+"""Request ids, the JSON body cap and the dashboard security headers."""
+
+import logging
+import uuid
+
+from vahak.api.errors import ApiError, error_response
+from vahak_protocol.errors import ErrorCode
+
+log = logging.getLogger("vahak")
+MAX_BODY = 1_000_000
+# Only the bundle upload takes a larger body: an archive of up to 20 MB.
+MAX_UPLOAD = 21_000_000
+
+SECURITY_HEADERS = [
+    (
+        b"content-security-policy",
+        b"default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; "
+        b"form-action 'self'; frame-ancestors 'none'",
+    ),
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+]
+
+
+class EdgeMiddleware:
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        request_id = uuid.uuid4().hex
+        scope.setdefault("state", {})["request_id"] = request_id
+        started = False
+
+        async def send_with_headers(message):
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+                headers = list(message.get("headers", []))
+                headers += SECURITY_HEADERS + [(b"x-request-id", request_id.encode())]
+                if scope["path"].startswith(("/api/", "/v1/")):
+                    if not any(k.lower() == b"cache-control" for k, _ in headers):
+                        headers.append((b"cache-control", b"no-store"))
+                message = {**message, "headers": headers}
+            await send(message)
+
+        upload = scope["method"] == "POST" and scope["path"] == "/api/bundles"
+        limit = MAX_UPLOAD if upload else MAX_BODY
+        # Read the whole body first, so a chunked upload cannot slip past the cap.
+        chunks, size = [], 0
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            size += len(message.get("body", b""))
+            if size > limit:
+                too_large = ApiError(ErrorCode.payload_too_large, "The request body is too large.")
+                return await error_response(too_large)(scope, receive, send_with_headers)
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body"):
+                break
+        replayed = False
+
+        async def replay():
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
+            return await receive()
+
+        try:
+            await self.app(scope, replay, send_with_headers)
+        except Exception:
+            # The id traces a failure without logging what was sent.
+            log.exception("request %s failed", request_id)
+            if started:
+                raise
+            internal = ApiError(ErrorCode.internal, "Something went wrong on the server.")
+            await error_response(internal)(scope, receive, send_with_headers)
