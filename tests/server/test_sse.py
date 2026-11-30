@@ -1,0 +1,193 @@
+"""The event stream, against a real server."""
+
+import asyncio
+import json
+from datetime import timedelta
+
+import httpx
+import pytest
+from httpx_sse import aconnect_sse
+from server_helpers import ADMIN_EMAIL, ORIGIN, PASSWORD, V1, identity
+from sqlalchemy import select
+
+from vahak.auth import sessions
+from vahak.ids import utcnow
+from vahak.models import DeviceCommand
+from vahak.tasks import reaper
+
+
+class Pilot:
+    """Signs in over plain http, so it carries the Secure cookie by hand."""
+
+    def __init__(self, base):
+        self.client = httpx.AsyncClient(base_url=base, headers={"Origin": ORIGIN})
+
+    async def __aenter__(self):
+        response = await self.client.post(
+            "/api/auth/login", json={"email": ADMIN_EMAIL, "password": PASSWORD}
+        )
+        token = response.cookies[sessions.COOKIE]
+        self.client.headers.update(
+            {"Cookie": f"{sessions.COOKIE}={token}", "X-CSRF-Token": response.json()["csrf_token"]}
+        )
+        return self.client
+
+    async def __aexit__(self, *_):
+        await self.client.aclose()
+
+
+async def pair(pilot, base, name="laptop"):
+    code = (await pilot.post("/api/pairing-codes", json={"device_name": name})).json()["code"]
+    client = httpx.AsyncClient(base_url=base, headers=V1, timeout=10)
+    done = (await client.post("/v1/pairing/complete", json={"code": code, **identity(name)})).json()
+    client.headers["Authorization"] = f"Bearer {done['token']}"
+    return client, done["device_id"]
+
+
+async def next_event(events, name=None, timeout=5):
+    async def read():
+        async for event in events:
+            if name is None or event.event == name:
+                return event.event, json.loads(event.data)
+        return None
+
+    return await asyncio.wait_for(read(), timeout)
+
+
+async def test_the_stream_starts_with_hello_and_shows_the_device_online(live_server):
+    app, base = live_server
+    async with Pilot(base) as pilot:
+        vahan, device_id = await pair(pilot, base)
+        async with aconnect_sse(vahan, "GET", "/v1/events") as source:
+            events = source.aiter_sse()
+            name, hello = await next_event(events)
+            assert name == "hello"
+            assert hello["heartbeat_interval_s"] == 15 and hello["ping_interval_s"] == 20
+            device = (await pilot.get(f"/api/devices/{device_id}")).json()
+            assert device["online"] and device["stream_open"]
+
+
+async def test_commands_arrive_are_resent_until_acked_and_expire(live_server):
+    app, base = live_server
+    state = app.state.vahak
+    async with Pilot(base) as pilot:
+        vahan, device_id = await pair(pilot, base)
+        # Sent while the device is away: delivered when it connects.
+        await pilot.post(f"/api/devices/{device_id}/pause")
+        async with aconnect_sse(vahan, "GET", "/v1/events") as source:
+            _, first = await next_event(source.aiter_sse(), "command")
+            assert first["type"] == "pause"
+        async with aconnect_sse(vahan, "GET", "/v1/events") as source:
+            events = source.aiter_sse()
+            _, again = await next_event(events, "command")
+            assert again["id"] == first["id"]  # not acked, so resent
+            ack = f"/v1/commands/{first['id']}/ack"
+            assert (await vahan.post(ack, json={"status": "received"})).status_code == 204
+            assert (await vahan.post(ack, json={"status": "completed"})).status_code == 204
+            assert (await vahan.post(ack, json={"status": "failed"})).status_code == 204
+            await pilot.post(f"/api/devices/{device_id}/resume")
+            _, live = await next_event(events, "command")
+            assert live["type"] == "resume"
+        async with state.db.read() as session:
+            row = await session.scalar(select(DeviceCommand).where(DeviceCommand.type == "pause"))
+        assert row.status == "acked"  # the first final status won
+        await reaper.run_once(state, utcnow() + timedelta(minutes=11))
+        async with state.db.read() as session:
+            statuses = {r.type: r.status for r in await session.scalars(select(DeviceCommand))}
+        assert statuses == {"pause": "acked", "resume": "expired"}
+
+
+async def test_a_new_stream_closes_the_old_one_and_revoking_closes_it(live_server):
+    app, base = live_server
+    async with Pilot(base) as pilot:
+        vahan, device_id = await pair(pilot, base)
+        async with aconnect_sse(vahan, "GET", "/v1/events") as old:
+            old_events = old.aiter_sse()
+            await next_event(old_events, "hello")
+            async with aconnect_sse(vahan, "GET", "/v1/events") as new:
+                new_events = new.aiter_sse()
+                await next_event(new_events, "hello")
+                assert await next_event(old_events) is None  # closed by the server
+                await pilot.post(f"/api/devices/{device_id}/revoke")
+                assert await next_event(new_events) is None
+            refused = await vahan.get("/v1/events")
+            assert refused.json()["error"]["code"] == "device_revoked"
+
+
+async def test_job_available_and_source_state_reach_the_vahan(live_server):
+    app, base = live_server
+    async with Pilot(base) as pilot:
+        vahan, _ = await pair(pilot, base)
+        async with aconnect_sse(vahan, "GET", "/v1/events") as stream:
+            events = stream.aiter_sse()
+            await next_event(events, "hello")
+            source = (
+                await pilot.post(
+                    "/api/sources", json={"name": "s", "base_url": "https://example.com"}
+                )
+            ).json()
+            await pilot.post(
+                "/api/jobs",
+                json={
+                    "source_id": source["id"],
+                    "urls": ["https://example.com/1", "https://example.com/2"],
+                },
+            )
+            await next_event(events, "job_available")
+            await vahan.post(
+                "/v1/heartbeat",
+                json={
+                    "at": "2026-11-28T10:00:00+00:00",
+                    "cpu_percent": 1,
+                    "ram_percent": 1,
+                    "sandbox": {"status": "ok"},
+                },
+            )
+            grant = (await vahan.post("/v1/attempts/next", json={})).json()
+            _, current = await next_event(events, "source_state")
+            assert [(h["name"], h["state"]) for h in current["hosts"]] == [
+                ("example.com", "healthy")
+            ]
+            await vahan.post(
+                f"/v1/attempts/{grant['attempt']['id']}/result",
+                json={"status": "failed", "http_status": 429, "retry_after_s": 60},
+            )
+            _, backing = await next_event(events, "source_state")
+            assert backing["hosts"][0]["state"] == "backing_off"
+            assert backing["hosts"][0]["backoff_until"]
+
+
+async def test_the_dashboard_feed_says_what_changed(live_server):
+    app, base = live_server
+    async with Pilot(base) as pilot:
+        async with aconnect_sse(pilot, "GET", "/api/events", timeout=10) as feed:
+            events = feed.aiter_sse()
+            await next_event(events, "hello")
+            async with Pilot(base) as second:
+                vahan, device_id = await pair(second, base)
+                await vahan.aclose()
+            _, change = await next_event(events, "change")
+            assert change == {"type": "device", "id": device_id}
+
+
+async def test_the_feed_needs_a_session(live_server):
+    _, base = live_server
+    async with httpx.AsyncClient(base_url=base) as stranger:
+        assert (await stranger.get("/api/events")).status_code == 401
+        assert (await stranger.get("/v1/events", headers=V1)).status_code == 401
+
+
+async def test_the_dashboard_feed_ends_when_the_session_does(live_server):
+    from dataclasses import replace
+
+    app, base = live_server
+    app.state.vahak.config = replace(app.state.vahak.config, feed_recheck_s=0.1)
+    async with Pilot(base) as pilot:
+        async with aconnect_sse(pilot, "GET", "/api/events", timeout=10) as feed:
+            events = feed.aiter_sse()
+            await next_event(events, "hello")
+            assert (await pilot.post("/api/auth/logout")).status_code == 204
+            assert await next_event(events) is None
+
+
+pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")

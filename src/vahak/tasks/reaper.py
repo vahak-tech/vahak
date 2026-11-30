@@ -1,0 +1,189 @@
+"""The periodic task: lost attempts, expired slots and pruning."""
+
+import asyncio
+import logging
+from datetime import datetime, timedelta
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vahak.ids import utcnow
+from vahak.models import (
+    AdminSession,
+    Attempt,
+    Device,
+    DeviceCommand,
+    Heartbeat,
+    Job,
+    JobTarget,
+    PairingCode,
+    RateLimitState,
+    Source,
+)
+from vahak.services import jobs, rate_limits, settings, source_state, trail
+from vahak.services.access import get_owned
+
+log = logging.getLogger("vahak.reaper")
+HEARTBEAT_LIFE = timedelta(hours=48)
+UNAPPROVED_LIFE = timedelta(hours=24)  # proposed
+EXPIRED_COMMAND_LIFE = timedelta(days=1)
+
+
+async def _losses_in_a_row(session: AsyncSession, org_id, target_id) -> int:
+    statuses = await session.scalars(
+        select(Attempt.status)
+        .where(Attempt.org_id == org_id, Attempt.target_id == target_id)
+        .order_by(Attempt.number.desc())
+    )
+    count = 0
+    for status in statuses:
+        if status != "lost":
+            break
+        count += 1
+    return count
+
+
+async def close_lost(session: AsyncSession, lost_after: timedelta, now: datetime) -> list[Attempt]:
+    """A device silent for 5 minutes while holding an attempt has lost it.
+
+    Runs across every org: this is the server's own housekeeping.
+    """
+    cutoff = now - lost_after
+    rows = list(
+        await session.scalars(
+            select(Attempt)
+            .join(Device, (Device.org_id == Attempt.org_id) & (Device.id == Attempt.device_id))
+            .where(
+                Attempt.status == "running",
+                Attempt.started_at < cutoff,
+                func.coalesce(Device.last_seen_at, Attempt.started_at) < cutoff,
+            )
+        )
+    )
+    limit = await settings.get(session, settings.MAX_LOSS_RETRIES)
+    for attempt in rows:
+        attempt.status, attempt.finished_at, attempt.error = "lost", now, "device_silent"
+        await session.flush()
+        job = await get_owned(session, Job, attempt.org_id, attempt.job_id)
+        target = await get_owned(session, JobTarget, attempt.org_id, attempt.target_id)
+        losses = await _losses_in_a_row(session, attempt.org_id, target.id)
+        if job.status == "aborted":
+            target.status = "ignored"
+        elif limit is not None and losses > limit:
+            target.status = "failed"
+            job.last_error = "lost_retry_limit"
+        else:
+            # The next grant creates the retry, with retry_of set, and bills it.
+            target.status = "pending"
+        trail.record(
+            session,
+            attempt.org_id,
+            "attempt_lost",
+            object_type="attempt",
+            object_id=attempt.id,
+            device_id=str(attempt.device_id),
+            target_status=target.status,
+        )
+        await rate_limits.refresh_in_flight(session, attempt.egress_ip, now)
+        await jobs.evaluate(session, job)
+    return rows
+
+
+async def prune(session: AsyncSession, now: datetime) -> None:
+    await session.execute(delete(Heartbeat).where(Heartbeat.at < now - HEARTBEAT_LIFE))
+    expired = await session.scalars(
+        select(DeviceCommand).where(
+            DeviceCommand.status.in_(("pending", "delivered")), DeviceCommand.expires_at <= now
+        )
+    )
+    for command in expired:
+        command.status = "expired"
+    await session.execute(
+        delete(DeviceCommand).where(
+            DeviceCommand.status == "expired", DeviceCommand.expires_at < now - EXPIRED_COMMAND_LIFE
+        )
+    )
+    await session.execute(delete(AdminSession).where(AdminSession.expires_at < now))
+
+    # Pending devices from owner requests: never approved, or approved and then left with
+    # a code that expired or was revoked.
+    has_code = select(PairingCode.device_id)
+    unapproved = await session.scalars(
+        select(Device).where(
+            Device.status == "pending",
+            Device.created_at < now - UNAPPROVED_LIFE,
+            Device.id.not_in(has_code),
+        )
+    )
+    stale = list(unapproved)
+    lapsed = await session.scalars(
+        select(Device).where(
+            Device.status == "pending",
+            Device.id.in_(
+                select(PairingCode.device_id).where(
+                    PairingCode.origin == "owner_request",
+                    PairingCode.used_at.is_(None),
+                    PairingCode.revoked_at.is_not(None) | (PairingCode.expires_at <= now),
+                )
+            ),
+            Device.id.not_in(
+                select(PairingCode.device_id).where(
+                    PairingCode.revoked_at.is_(None),
+                    PairingCode.used_at.is_(None),
+                    (PairingCode.expires_at.is_(None)) | (PairingCode.expires_at > now),
+                )
+            ),
+        )
+    )
+    stale += list(lapsed)
+    for device in stale:
+        await session.execute(
+            delete(PairingCode).where(
+                PairingCode.org_id == device.org_id, PairingCode.device_id == device.id
+            )
+        )
+        await session.delete(device)
+
+
+async def run_once(state, now: datetime | None = None) -> list[Attempt]:
+    now = now or utcnow()
+    async with state.db.write() as session:
+        lost = await close_lost(session, timedelta(seconds=state.config.lost_after_s), now)
+        held = await session.scalars(
+            select(RateLimitState.egress_ip).where(RateLimitState.in_flight > 0).distinct()
+        )
+        for egress in list(held):
+            await rate_limits.refresh_in_flight(session, egress, now)
+        await prune(session, now)
+
+    # Tell Vahans when a timed backoff has ended.
+    ended = []
+    async with state.db.read() as session:
+        for host, egress in list(state.memory.backoffs):
+            row = await rate_limits.entry(session, "host", host, egress)
+            if rate_limits.condition(row, now)[0] != "backing_off":
+                state.memory.backoffs.discard((host, egress))
+                ended.append(host)
+        if ended:
+            for source in await session.scalars(select(Source)):
+                await source_state.publish(session, state.hub, source.org_id, source.id)
+
+    for attempt in lost:
+        state.hub.publish(attempt.org_id, "attempt", attempt.id)
+        state.hub.publish(attempt.org_id, "job", attempt.job_id)
+    if lost:
+        from vahak.services.nudge import job_available
+
+        for org_id in {a.org_id for a in lost}:
+            await job_available(state, org_id)
+    state.limits.prune()
+    return lost
+
+
+async def run_forever(state) -> None:
+    while True:
+        await asyncio.sleep(state.config.reaper_interval_s)
+        try:
+            await run_once(state)
+        except Exception:
+            log.exception("reaper pass failed")
