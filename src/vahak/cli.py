@@ -1,0 +1,236 @@
+"""The ``vahak`` command."""
+
+import logging
+import os
+from pathlib import Path
+
+import typer
+
+from vahak import setup, signing
+from vahak.auth.passwords import RULE
+from vahak.config import SELF_HOSTED, Config
+from vahak.db import Database
+from vahak.services import settings
+
+app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    help="Vahak: a polite-by-design scraping coordinator.",
+)
+admin_app = typer.Typer(no_args_is_help=True, help="Manage dashboard accounts.")
+app.add_typer(admin_app, name="admin")
+keys_app = typer.Typer(no_args_is_help=True, help="The pilot's signing key.")
+app.add_typer(keys_app, name="keys")
+bundle_app = typer.Typer(no_args_is_help=True, help="Sign and add script bundles.")
+app.add_typer(bundle_app, name="bundle")
+
+
+def _password(env: str, prompt: str) -> str:
+    return os.environ.get(env) or typer.prompt(
+        f"{prompt}\n{RULE}\nPassword", hide_input=True, confirmation_prompt=True
+    )
+
+
+def _fail(problem: Exception):
+    typer.secho(str(problem), fg="red", err=True)
+    raise typer.Exit(1)
+
+
+@app.command()
+def migrate(
+    email: str = typer.Option(None, envvar="VAHAK_ADMIN_EMAIL", help="First admin's email."),
+    org_name: str = typer.Option("My Vahak", help="Name of the organisation."),
+) -> None:
+    """Create or upgrade the database. On first run, also create the admin."""
+    config = Config.from_env()
+    setup.migrate(config)
+    typer.echo(f"Database is up to date: {config.database_path}")
+    if config.mode != SELF_HOSTED or setup.run(setup.has_org(config)):
+        return
+    email = email or typer.prompt("Admin email")
+    try:
+        org_id = setup.run(
+            setup.create_instance(
+                config,
+                email,
+                _password("VAHAK_ADMIN_PASSWORD", "Choose the admin password."),
+                org_name,
+            )
+        )
+    except (ValueError, setup.SetupError) as problem:
+        _fail(problem)
+    typer.echo(f"Created the admin account {email}.")
+    typer.echo(f"Organisation id (you need it to sign bundles): {org_id}")
+
+
+app.command("init", help="The same as `vahak migrate`.")(migrate)
+
+
+@admin_app.command("add-demo")
+def add_demo(email: str = typer.Option(..., help="Email of the read-only demo login.")) -> None:
+    """Add a login that can look at everything and change nothing."""
+    try:
+        setup.run(
+            setup.add_user(
+                Config.from_env(),
+                email,
+                _password("VAHAK_DEMO_PASSWORD", "Choose the demo password."),
+                read_only=True,
+            )
+        )
+    except (ValueError, setup.SetupError) as problem:
+        _fail(problem)
+    typer.echo(f"Added the read-only login {email}.")
+
+
+@admin_app.command("trusted-proxies")
+def trusted_proxies(
+    addresses: list[str] = typer.Argument(
+        None, help="Addresses or networks of your reverse proxy, like 127.0.0.1. None clears them."
+    ),
+) -> None:
+    """Which proxies may say who the real client is. Needed behind Caddy or nginx."""
+    import ipaddress
+
+    config = Config.from_env()
+    cleaned = []
+    for address in addresses or []:
+        try:
+            cleaned.append(str(ipaddress.ip_network(address, strict=False)))
+        except ValueError:
+            _fail(ValueError(f"{address} is not an address or network."))
+
+    async def save() -> None:
+        db = Database(config.database_url)
+        try:
+            async with db.write() as session:
+                await settings.put(session, settings.TRUSTED_PROXIES, cleaned)
+        finally:
+            await db.dispose()
+
+    setup.run(save())
+    typer.echo(f"Trusted proxies: {', '.join(cleaned) or 'none'}")
+
+
+@admin_app.command("reset-password")
+def reset_password(email: str = typer.Option(...)) -> None:
+    """Set a new password and end that account's sessions."""
+    try:
+        setup.run(
+            setup.reset_password(
+                Config.from_env(),
+                email,
+                _password("VAHAK_ADMIN_PASSWORD", "Choose a new password."),
+            )
+        )
+    except (ValueError, setup.SetupError) as problem:
+        _fail(problem)
+    typer.echo("Password changed. Every session of that account has ended.")
+
+
+@app.command()
+def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
+    """Run the server. Put TLS in front of it for anything but this machine."""
+    import uvicorn
+
+    from vahak.app import create_app
+
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    config = Config.from_env()
+    try:
+        application = create_app(config)
+    except RuntimeError as problem:
+        _fail(problem)
+    # proxy_headers stays off: client addresses come only from trusted_proxies.
+    uvicorn.run(
+        application,
+        host=host,
+        port=port,
+        proxy_headers=False,
+        server_header=False,
+        timeout_graceful_shutdown=5,
+    )
+
+
+@keys_app.command("generate")
+def keys_generate(
+    out: Path = typer.Option(None, help="Where to write the private key. Default: the data dir."),
+) -> None:
+    """Make the signing key. Keep the private file safe: whoever has it can run scripts."""
+    config = Config.from_env()
+    path = out or signing.default_key_path(config)
+    try:
+        fingerprint = setup.run(signing.generate(config, path))
+    except (signing.SigningError, ValueError) as problem:
+        _fail(problem)
+    typer.echo(f"Private key: {path} (keep it secret, and back it up)")
+    typer.echo(f"Fingerprint: {fingerprint}")
+    typer.echo("Each Vahan shows this fingerprint when it pairs. Confirm it matches.")
+
+
+@keys_app.command("show-public")
+def keys_show_public() -> None:
+    """The public key and fingerprint devices will pin."""
+    found = setup.run(signing.show_public(Config.from_env()))
+    if found is None:
+        _fail(RuntimeError("No key is installed. Run `vahak keys generate`."))
+    typer.echo(f"Public key:  {found[0]}")
+    typer.echo(f"Fingerprint: {found[1]}")
+
+
+@keys_app.command("install")
+def keys_install(public_key: str = typer.Argument(..., help="Base64 of the 32-byte public key.")):
+    """Use a key made elsewhere. The private half never has to be on this server."""
+    try:
+        fingerprint = setup.run(signing.install(Config.from_env(), public_key))
+    except ValueError as problem:
+        _fail(problem)
+    typer.echo(f"Installed. Fingerprint: {fingerprint}")
+
+
+@bundle_app.command("sign")
+def bundle_sign(
+    folder: Path = typer.Argument(..., exists=True, file_okay=False, help="Has manifest.json."),
+    version: int = typer.Option(1, min=1),
+    days: int = typer.Option(90, min=1, max=365, help="How long the signature stays valid."),
+    key: Path = typer.Option(None, help="The private key. Default: the one in the data dir."),
+    out: Path = typer.Option(Path("."), file_okay=False, help="Where to write the two files."),
+) -> None:
+    """Zip the folder and sign it. Writes NAME-vN.zip and NAME-vN.sig.json."""
+    config = Config.from_env()
+    try:
+        data, manifest = signing.pack(folder)
+        private = signing.load_private(key or signing.default_key_path(config))
+        org_id = setup.run(signing.default_org(config))
+        envelope = signing.sign(data, manifest, private, org_id, version, days)
+    except (signing.SigningError, ValueError) as problem:
+        _fail(problem)
+    stem = f"{folder.resolve().name}-v{version}"
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"{stem}.zip").write_bytes(data)
+    (out / f"{stem}.sig.json").write_text(envelope)
+    typer.echo(f"Wrote {out / (stem + '.zip')} and {out / (stem + '.sig.json')}")
+
+
+@bundle_app.command("add")
+def bundle_add(
+    archive: Path = typer.Argument(..., exists=True, dir_okay=False),
+    signature: Path = typer.Argument(..., exists=True, dir_okay=False),
+    name: str = typer.Option("", help="A name for the dashboard."),
+) -> None:
+    """Put a signed bundle on this server, so a source can use it."""
+    try:
+        view = setup.run(
+            signing.add_bundle(
+                Config.from_env(), name or archive.stem, archive.read_bytes(), signature.read_text()
+            )
+        )
+    except Exception as problem:  # the ApiError message says what is wrong
+        _fail(problem)
+    typer.echo(f"Added {view['name']} v{view['version']} ({view['sha256'][:12]}).")
+
+
+if __name__ == "__main__":
+    app()
