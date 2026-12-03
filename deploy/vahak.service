@@ -1,0 +1,36 @@
+[Unit]
+Description=Vahak server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=vahak
+Group=vahak
+WorkingDirectory=/var/lib/vahak
+Environment=VAHAK_DATA_DIR=/var/lib/vahak
+Environment=VAHAK_PUBLIC_URL=https://vahak.example.org
+# Set the first admin once, with `vahak migrate`, then delete these two lines:
+#Environment=VAHAK_ADMIN_EMAIL=you@example.org
+#EnvironmentFile=-/etc/vahak/first-admin.env
+ExecStartPre=/opt/vahak/bin/vahak migrate
+ExecStart=/opt/vahak/bin/vahak serve --host 127.0.0.1 --port 8000
+Restart=on-failure
+RestartSec=3
+
+# The server needs its data folder and nothing else.
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/vahak
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

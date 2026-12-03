@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up the Vahak data folder
+
+[Service]
+Type=oneshot
+User=vahak
+Group=vahak
+Environment=VAHAK_DATA_DIR=/var/lib/vahak
+Environment=VAHAK_BACKUP_DIR=/var/backups/vahak
+ExecStart=/opt/vahak/deploy/backup.sh

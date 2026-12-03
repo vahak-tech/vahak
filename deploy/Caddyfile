@@ -1,0 +1,16 @@
+# Put this in front of `vahak serve`. Caddy gets and renews the TLS certificate itself.
+# Replace the name with your own, and point its DNS record at this machine first.
+vahak.example.org {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8000 {
+		# The server is told these hops are trusted: `vahak admin trusted-proxies 127.0.0.1`.
+		flush_interval -1   # keeps the live event streams (SSE) flowing
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		-Server
+	}
+	request_body {
+		max_size 21MB   # bundle uploads are up to 20 MB, everything else is under 1 MB
+	}
+}
