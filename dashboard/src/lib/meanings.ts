@@ -1,0 +1,62 @@
+// Plain-language meanings for the codes the server and the Vahans report. They come from the
+// server guide ("Things you will see") and the design documents.
+
+export const ERROR_MEANING: Record<string, string> = {
+  blocked_by_robots: "robots.txt forbids that page, so no request was made.",
+  robots_unavailable: "robots.txt could not be read, so the site waits and is tried again later.",
+  blocked_by_owner: "The Vahan's owner does not allow that site.",
+  extra_navigation: "The script tried a second page load. One navigation per attempt is allowed.",
+  bundle_rejected: "A Vahan refused the script: wrong key, wrong organisation or expired.",
+  sandbox_unsafe: "The device's box failed its own test and ran nothing. Another device takes the page.",
+  challenge_page: "The site returned a bot check. Vahak will not try to get past it.",
+  render_unavailable: "The script asked for a browser, which this runtime does not have.",
+};
+
+export const meaningOf = (code: string | null | undefined) => (code ? ERROR_MEANING[code] : undefined);
+
+/** Events worth a look, and what each one means. */
+export const WORTH_A_LOOK = new Set([
+  "unmetered_request",
+  "sandbox_unsafe",
+  "bundle_rejected",
+  "execution_disabled_by_owner",
+  "host_blocked",
+  "attempt_lost",
+  "command_failed",
+  "login_failed",
+]);
+
+export const EVENT_MEANING: Record<string, string> = {
+  unmetered_request: "A script made a request outside its one granted navigation.",
+  sandbox_unsafe: "A device's box failed its own test, so it ran nothing.",
+  bundle_rejected: "A device refused a script: the signature or archive did not check out.",
+  host_blocked: "A site refused a device repeatedly, so the host is paused for that address.",
+  host_unblocked: "A pilot lifted the pause on a host.",
+  attempt_lost: "A device went silent mid-attempt, so the attempt was closed and the page goes back in the queue.",
+  command_failed: "A device could not carry out a command.",
+  login_failed: "A sign-in with a wrong email or password.",
+  device_paired: "A device finished pairing and pinned the pilot's key.",
+  device_revoked: "A device was removed and is refused from now on.",
+  device_pause: "A pilot paused a device.",
+  device_resume: "A pilot resumed a device.",
+  pairing_requested: "Someone asked to lend a device.",
+  pairing_approved: "A pilot approved a request and a code was made.",
+  pairing_code_created: "A pairing code was made for a new device.",
+  pairing_code_revoked: "A pairing code was cancelled.",
+  pairing_code_rotated: "A pairing code was replaced by a new one.",
+  token_rotated: "A device replaced its access token.",
+  bundle_added: "A signed script was added.",
+  job_created: "A job was created.",
+  job_aborted: "A job was aborted.",
+  login: "A pilot signed in.",
+};
+
+export type EventGroup = "needs_a_look" | "devices" | "jobs" | "access";
+
+export function eventGroup(action: string): EventGroup {
+  if (WORTH_A_LOOK.has(action) && action !== "login_failed") return "needs_a_look";
+  if (action === "login_failed") return "access";
+  if (/^(device_|pairing_|token_)/.test(action)) return "devices";
+  if (/^(job_|bundle_|host_|attempt_)/.test(action)) return "jobs";
+  return "access";
+}
