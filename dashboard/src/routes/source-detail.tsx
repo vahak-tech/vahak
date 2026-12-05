@@ -1,0 +1,638 @@
+import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { AlertTriangle, ArrowLeft, Trash2, X } from "lucide-react";
+import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
+import { ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import { BlockPolicyField } from "@/components/app/source-fields";
+import { StatusBadge } from "@/components/app/status";
+import { CountBar } from "@/components/app/visuals";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Switch } from "@/components/ui/switch";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  api,
+  ApiError,
+  errorText,
+  fieldProblems,
+  type Bundle,
+  type HostState,
+  type Job,
+  type Source,
+} from "@/lib/api";
+import { isType, useQuery } from "@/lib/query";
+import { useReadOnly } from "@/lib/session";
+import { toast } from "@/lib/toast";
+import { hostOf, plural, words } from "@/lib/utils";
+
+const DISMISSED = "vahak-dismissed-warnings";
+function readDismissed(): string[] {
+  try {
+    return JSON.parse(window.localStorage.getItem(DISMISSED) ?? "[]");
+  } catch {
+    return [];
+  }
+}
+function writeDismissed(keys: string[]) {
+  try {
+    window.localStorage.setItem(DISMISSED, JSON.stringify(keys.slice(-200)));
+  } catch {
+    // a blocked store only means the warning comes back next time
+  }
+}
+
+export function SourceDetail() {
+  const { id = "" } = useParams();
+  const navigate = useNavigate();
+  const readOnly = useReadOnly();
+  const [dismissed, setDismissed] = useState<string[]>(readDismissed);
+  const [editing, setEditing] = useState(false);
+  const [archiving, setArchiving] = useState(false);
+
+  const { data, error, loading, reload } = useQuery(
+    `source:${id}`,
+    async () => {
+      const [source, bundles, jobs, hosts] = await Promise.all([
+        api<Source>("GET", `/sources/${id}`),
+        api<{ bundles: Bundle[] }>("GET", "/bundles"),
+        api<{ jobs: Job[] }>("GET", "/jobs"),
+        api<{ entries: HostState[] }>("GET", "/rate-state"),
+      ]);
+      return {
+        source,
+        bundles: bundles.bundles,
+        jobs: jobs.jobs.filter((j) => j.source_id === id),
+        hosts: hosts.entries,
+      };
+    },
+    { on: (c) => (c.type === "source" && c.id === id) || c.type === "job" },
+  );
+
+  const back = (
+    <Link to="/sources" className="mb-2 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+      <ArrowLeft className="size-3.5" /> Sources
+    </Link>
+  );
+
+  if (error && !data) {
+    const missing = error instanceof ApiError && error.status === 404;
+    return (
+      <>
+        <PageHeader title={missing ? "No such source" : "Source"} back={back} />
+        {missing ? <p className="text-sm text-muted-foreground">It may have been archived.</p> : <ErrorState error={error} retry={reload} />}
+      </>
+    );
+  }
+  if (loading || !data) {
+    return (
+      <>
+        <PageHeader title="Source" back={back} />
+        <LoadingRows />
+      </>
+    );
+  }
+
+  const { source, bundles, jobs, hosts } = data;
+  const host = hostOf(source.base_url);
+  const blocked = hosts.filter((h) => h.host === host || h.host.endsWith(`.${host}`) || host.endsWith(`.${h.host}`));
+  const warnings = source.warnings.filter((w) => !dismissed.includes(`${w.rule_id}:${w.kind}`));
+  const live = jobs.some((j) => ["queued", "running", "paused"].includes(j.status));
+
+  return (
+    <>
+      <PageHeader
+        back={back}
+        title={source.name}
+        description={
+          <a href={source.base_url} target="_blank" rel="noreferrer noopener" className="underline-offset-4 hover:underline">
+            {source.base_url}
+          </a>
+        }
+        actions={
+          <>
+            <WriteButton variant="outline" onClick={() => setEditing(true)}>
+              Edit details
+            </WriteButton>
+            <WriteButton variant="outline" onClick={() => setArchiving(true)} disabled={live}>
+              <Trash2 /> Archive
+            </WriteButton>
+          </>
+        }
+      />
+
+      <div className="mb-6 flex flex-col gap-3">
+        {!source.instruction && (
+          <Alert variant="warn">
+            <AlertTriangle />
+            <AlertTitle>No script yet</AlertTitle>
+            <AlertDescription>Choose a signed script below before you start a job.</AlertDescription>
+          </Alert>
+        )}
+        {blocked.length > 0 && (
+          <Alert variant="bad">
+            <AlertTriangle />
+            <AlertTitle>{host} is {blocked.some((b) => b.state === "blocked") ? "blocked" : "backing off"} for a device</AlertTitle>
+            <AlertDescription>
+              Pages for it wait until the block ends.{" "}
+              <Link to="/hosts" className="underline underline-offset-4">
+                See hosts
+              </Link>
+            </AlertDescription>
+          </Alert>
+        )}
+        {warnings.map((w) => (
+          <Alert key={`${w.rule_id}:${w.kind}`} variant="warn">
+            <AlertTriangle />
+            <AlertTitle className="flex items-center justify-between gap-2">
+              Politeness warning
+              <button
+                type="button"
+                className="rounded p-0.5 opacity-70 hover:opacity-100"
+                aria-label="Dismiss this warning"
+                onClick={() => {
+                  const next = [...dismissed, `${w.rule_id}:${w.kind}`];
+                  setDismissed(next);
+                  writeDismissed(next);
+                }}
+              >
+                <X className="size-3.5" />
+              </button>
+            </AlertTitle>
+            <AlertDescription>{w.message ?? words(w.kind)}</AlertDescription>
+          </Alert>
+        ))}
+      </div>
+
+      <ScriptSection source={source} bundles={bundles} onSaved={reload} />
+      <RulesSection source={source} onChanged={reload} />
+      <PolicySection source={source} onSaved={reload} />
+      <StartJobSection source={source} />
+
+      <Section title="Jobs for this source">
+        {jobs.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No jobs yet.</p>
+        ) : (
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Job</TableHead>
+                <TableHead>Status</TableHead>
+                <TableHead>Progress</TableHead>
+                <TableHead>Created</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {jobs.slice(0, 10).map((job) => (
+                <TableRow key={job.id}>
+                  <TableCell>
+                    <Link to={`/jobs/${job.id}`} className="underline underline-offset-4">
+                      {plural(Object.values(job.counts).reduce((a, b) => a + b, 0), "page")}
+                    </Link>
+                  </TableCell>
+                  <TableCell>
+                    <StatusBadge value={job.status} />
+                  </TableCell>
+                  <TableCell className="w-64">
+                    <CountBar counts={job.counts} compact />
+                  </TableCell>
+                  <TableCell>
+                    <Ago value={job.created_at} />
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </Section>
+
+      <EditDialog source={source} open={editing} onOpenChange={setEditing} onSaved={reload} />
+      <Confirm
+        open={archiving}
+        onOpenChange={setArchiving}
+        title={`Archive ${source.name}?`}
+        confirm="Archive source"
+        destructive
+        onConfirm={async () => {
+          try {
+            await api("POST", `/sources/${source.id}/archive`);
+            toast.done(`Archived ${source.name}.`);
+            navigate("/sources");
+          } catch (problem) {
+            toast.fail(errorText(problem));
+          }
+        }}
+      >
+        It leaves the list of sources. Its jobs and results stay. A source with a job that has not
+        ended cannot be archived.
+      </Confirm>
+    </>
+  );
+}
+
+function ScriptSection({ source, bundles, onSaved }: { source: Source; bundles: Bundle[]; onSaved: () => void }) {
+  const linked = bundles.find((b) => b.id === source.instruction?.bundle_id);
+  const [bundleId, setBundleId] = useState(source.instruction?.bundle_id ?? "");
+  const [params, setParams] = useState(() => JSON.stringify(source.instruction?.params ?? {}, null, 2));
+  const [problem, setProblem] = useState<string | null>(null);
+  const { busy, run } = useAction();
+
+  useEffect(() => {
+    setBundleId(source.instruction?.bundle_id ?? "");
+    setParams(JSON.stringify(source.instruction?.params ?? {}, null, 2));
+  }, [source.instruction?.bundle_id, source.instruction?.sha256, source.instruction?.params]);
+
+  const items = useMemo(
+    () => Object.fromEntries(bundles.map((b) => [b.id, `${b.name} v${b.version}`])),
+    [bundles],
+  );
+  const newer = linked
+    ? bundles
+        .filter((b) => b.name === linked.name && b.version > linked.version)
+        .sort((a, b) => b.version - a.version)[0]
+    : undefined;
+
+  async function save(event?: FormEvent) {
+    event?.preventDefault();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(params || "{}");
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+    } catch {
+      setProblem("Settings must be a JSON object, like {\"pages\": 3}.");
+      return;
+    }
+    setProblem(null);
+    const body: Record<string, unknown> = { params: parsed };
+    if (bundleId && bundleId !== source.instruction?.bundle_id) body.bundle_id = bundleId;
+    else if (!source.instruction) {
+      setProblem("Choose a script first.");
+      return;
+    }
+    await run(() => api("PATCH", `/sources/${source.id}`, body), "Script saved.");
+    onSaved();
+  }
+
+  return (
+    <Section
+      title="Script"
+      description="New jobs copy this script. A job that is already running keeps the one it started with."
+    >
+      {bundles.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          There are no signed scripts yet.{" "}
+          <Link to="/bundles" className="underline underline-offset-4">
+            Add one under Bundles.
+          </Link>
+        </p>
+      ) : (
+        <form onSubmit={save} className="grid max-w-2xl gap-4">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="script">Script</Label>
+            <Select items={items} value={bundleId || null} onValueChange={(v) => setBundleId((v as string) ?? "")}>
+              <SelectTrigger id="script">
+                <SelectValue placeholder="Choose a bundle…" />
+              </SelectTrigger>
+              <SelectContent>
+                {bundles.map((b) => (
+                  <SelectItem key={b.id} value={b.id}>
+                    {b.name} v{b.version}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {linked && (
+              <p className="text-xs text-muted-foreground">
+                <Link to={`/bundles/${linked.id}`} className="underline underline-offset-4">
+                  See what it may do
+                </Link>
+                {newer && (
+                  <>
+                    {" · "}
+                    <button type="button" className="underline underline-offset-4" onClick={() => setBundleId(newer.id)}>
+                      Use version {newer.version}
+                    </button>
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="params">Settings for the script (JSON)</Label>
+            <Textarea
+              id="params"
+              value={params}
+              onChange={(e) => setParams(e.target.value)}
+              spellCheck={false}
+              className="min-h-20 font-mono text-xs"
+            />
+            <p className="text-xs text-muted-foreground">The script reads these as ctx.params.</p>
+          </div>
+          {problem && (
+            <p role="alert" className="text-sm text-bad">
+              {problem}
+            </p>
+          )}
+          <div>
+            <WriteButton type="submit" disabled={busy || (!bundleId && !source.instruction)}>
+              Save script
+            </WriteButton>
+          </div>
+        </form>
+      )}
+    </Section>
+  );
+}
+
+function RulesSection({ source, onChanged }: { source: Source; onChanged: () => void }) {
+  const readOnly = useReadOnly();
+  const { busy, run } = useAction();
+  const [scope, setScope] = useState<"host" | "registrable_domain">("host");
+  const [problems, setProblems] = useState<string[]>([]);
+  const host = hostOf(source.base_url);
+
+  async function add(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const data = new FormData(form);
+    const seconds = Number(data.get("seconds"));
+    if (!Number.isFinite(seconds) || seconds < 0) {
+      setProblems(["Seconds between requests must be a number, 0 or more."]);
+      return;
+    }
+    setProblems([]);
+    try {
+      await api("PUT", `/sources/${source.id}/rate-limits`, {
+        scope,
+        name: String(data.get("name")).trim() || host,
+        min_interval_ms: Math.round(seconds * 1000),
+        max_concurrency: Number(data.get("concurrency")) || 1,
+      });
+      toast.done("Rule saved.");
+      form.reset();
+      onChanged();
+    } catch (problem) {
+      const fields = fieldProblems(problem);
+      setProblems(fields.length ? fields : [errorText(problem)]);
+    }
+  }
+
+  return (
+    <Section
+      title="Politeness rules"
+      description="How long a device waits between requests to a site, and how many may run at once from one address. Without a rule it is 2 seconds, one at a time."
+    >
+      {source.rate_rules.length > 0 && (
+        <Table className="mb-4">
+          <TableHeader>
+            <TableRow>
+              <TableHead>Applies to</TableHead>
+              <TableHead>Name</TableHead>
+              <TableHead className="text-right">Seconds between requests</TableHead>
+              <TableHead className="text-right">At once</TableHead>
+              <TableHead className="w-10" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {source.rate_rules.map((rule) => {
+              const risky = rule.min_interval_ms < 1000 || rule.max_concurrency > 1;
+              return (
+                <TableRow key={rule.id}>
+                  <TableCell>{words(rule.scope)}</TableCell>
+                  <TableCell className="mono">{rule.name}</TableCell>
+                  <TableCell className={risky && rule.min_interval_ms < 1000 ? "text-right font-medium text-warn tabular-nums" : "text-right tabular-nums"}>
+                    {rule.min_interval_ms / 1000}
+                  </TableCell>
+                  <TableCell className={rule.max_concurrency > 1 ? "text-right font-medium text-warn tabular-nums" : "text-right tabular-nums"}>
+                    {rule.max_concurrency}
+                  </TableCell>
+                  <TableCell>
+                    {!readOnly && (
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Remove the rule for ${rule.name}`}
+                        disabled={busy}
+                        onClick={async () => {
+                          await run(() => api("DELETE", `/sources/${source.id}/rate-limits/${rule.id}`), "Rule removed.");
+                          onChanged();
+                        }}
+                      >
+                        <Trash2 />
+                      </Button>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+      {!readOnly && (
+        <form onSubmit={add} className="grid max-w-3xl items-end gap-3 sm:grid-cols-[10rem_1fr_8rem_6rem_auto]">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="rule-scope">Applies to</Label>
+            <Select
+              items={{ host: "one host", registrable_domain: "whole domain" }}
+              value={scope}
+              onValueChange={(v) => setScope(v as "host" | "registrable_domain")}
+            >
+              <SelectTrigger id="rule-scope">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="host">one host</SelectItem>
+                <SelectItem value="registrable_domain">whole domain</SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="rule-name">{scope === "host" ? "Host" : "Domain"}</Label>
+            <Input id="rule-name" name="name" placeholder={host} />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="rule-seconds">Seconds apart</Label>
+            <Input id="rule-seconds" name="seconds" inputMode="decimal" placeholder="2" required />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="rule-concurrency">At once</Label>
+            <Input id="rule-concurrency" name="concurrency" inputMode="numeric" defaultValue="1" />
+          </div>
+          <Button type="submit" variant="outline">
+            Save rule
+          </Button>
+        </form>
+      )}
+      {problems.map((p) => (
+        <p key={p} role="alert" className="mt-2 text-sm text-bad">
+          {p}
+        </p>
+      ))}
+    </Section>
+  );
+}
+
+function PolicySection({ source, onSaved }: { source: Source; onSaved: () => void }) {
+  const [value, setValue] = useState(source.block_policy);
+  const { busy, run } = useAction();
+  useEffect(() => setValue(source.block_policy), [source.block_policy]);
+  return (
+    <Section title="When a site refuses">
+      <div className="max-w-xl">
+        <BlockPolicyField value={value} onChange={setValue} />
+        <div className="mt-3">
+          <WriteButton
+            variant="outline"
+            disabled={busy || value === source.block_policy}
+            onClick={async () => {
+              await run(() => api("PATCH", `/sources/${source.id}`, { block_policy: value }), "Saved.");
+              onSaved();
+            }}
+          >
+            Save choice
+          </WriteButton>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+function StartJobSection({ source }: { source: Source }) {
+  const navigate = useNavigate();
+  const [text, setText] = useState("");
+  const [now, setNow] = useState(true);
+  const [problems, setProblems] = useState<string[]>([]);
+  const { busy, run } = useAction();
+  const urls = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  const unique = new Set(urls).size;
+
+  async function submit(event: FormEvent) {
+    event.preventDefault();
+    setProblems([]);
+    const job = await run(async () => {
+      try {
+        return await api<Job>("POST", "/jobs", { source_id: source.id, urls, start: now });
+      } catch (problem) {
+        const fields = fieldProblems(problem);
+        if (fields.length) setProblems(fields);
+        throw problem;
+      }
+    }, now ? "Job started." : "Job saved, ready to start.");
+    if (job) navigate(`/jobs/${job.id}`);
+  }
+
+  return (
+    <Section
+      title="Start a job"
+      description="One address per line. Each page is one request, counted once whether it succeeds or fails. Failed pages are not retried by themselves."
+    >
+      <form onSubmit={submit} className="grid max-w-2xl gap-3">
+        <Textarea
+          aria-label="Pages to fetch, one address per line"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          placeholder={`${source.base_url.replace(/\/$/, "")}/page/1/\n${source.base_url.replace(/\/$/, "")}/page/2/`}
+          spellCheck={false}
+          className="min-h-28 font-mono text-xs"
+          disabled={!source.instruction}
+        />
+        {problems.map((p) => (
+          <p key={p} role="alert" className="text-sm text-bad">
+            {p}
+          </p>
+        ))}
+        <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+          <label className="flex items-center gap-2 text-sm">
+            <Switch checked={now} onCheckedChange={setNow} aria-label="Start right away" />
+            Start right away
+          </label>
+          <WriteButton type="submit" disabled={busy || unique === 0 || !source.instruction}>
+            {now ? "Start a job" : "Save job"} ({plural(unique, "page")})
+          </WriteButton>
+          {!source.instruction && <span className="text-sm text-muted-foreground">Choose a script first.</span>}
+        </div>
+      </form>
+    </Section>
+  );
+}
+
+function EditDialog({
+  source,
+  open,
+  onOpenChange,
+  onSaved,
+}: {
+  source: Source;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSaved: () => void;
+}) {
+  const [problems, setProblems] = useState<string[]>([]);
+  const { busy, run } = useAction();
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setProblems([]);
+    const body: Record<string, string> = {};
+    const name = String(form.get("name")).trim();
+    const baseUrl = String(form.get("base_url")).trim();
+    if (name && name !== source.name) body.name = name;
+    if (baseUrl && baseUrl !== source.base_url) body.base_url = baseUrl;
+    if (Object.keys(body).length === 0) {
+      onOpenChange(false);
+      return;
+    }
+    try {
+      await api("PATCH", `/sources/${source.id}`, body);
+      toast.done("Saved.");
+      onSaved();
+      onOpenChange(false);
+    } catch (problem) {
+      const fields = fieldProblems(problem);
+      setProblems(fields.length ? fields : [errorText(problem)]);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <form onSubmit={submit} className="grid gap-4">
+          <DialogHeader>
+            <DialogTitle>Edit details</DialogTitle>
+            <DialogDescription>Changing the address does not move jobs that already exist.</DialogDescription>
+          </DialogHeader>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="edit-name">Name</Label>
+            <Input id="edit-name" name="name" defaultValue={source.name} maxLength={200} required />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="edit-url">Site address</Label>
+            <Input id="edit-url" name="base_url" defaultValue={source.base_url} required />
+          </div>
+          {problems.map((p) => (
+            <p key={p} role="alert" className="text-sm text-bad">
+              {p}
+            </p>
+          ))}
+          <DialogFooter>
+            <Button type="submit" disabled={busy}>
+              Save changes
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

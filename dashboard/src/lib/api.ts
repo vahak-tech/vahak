@@ -1,0 +1,319 @@
+// The dashboard calls only /api. The session lives in an HttpOnly cookie, and the
+// CSRF token is kept in memory, never in browser storage.
+
+export type Me = {
+  user: { email: string; name: string | null; read_only: boolean };
+  org: { id: string; name: string };
+  csrf_token: string;
+  mode: string;
+  pilot_key_fingerprint: string | null;
+};
+
+export type Owner = { name: string | null; contact: string | null; note: string | null };
+
+export type Device = {
+  id: string;
+  name: string;
+  status: "pending" | "paired" | "revoked";
+  online: boolean;
+  stream_open: boolean;
+  paused: boolean;
+  platform: string | null;
+  vahan_version: string | null;
+  protocol_version: string | null;
+  egress_ip: string | null;
+  last_seen_at: string | null;
+  sandbox_status: string | null;
+  pinned_key_fingerprint: string | null;
+  purge_mode: string | null;
+  paired_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+  owner: Owner;
+  capabilities: Record<string, unknown>;
+  current: { attempt_id: string; job_id: string; url: string } | null;
+};
+
+export type PairingRequest = {
+  id: string;
+  device_name: string;
+  platform: string | null;
+  vahan_version: string | null;
+  ip: string | null;
+  requested_at: string;
+  owner: Owner;
+};
+
+export type PairingCode = {
+  id: string;
+  device_id: string;
+  device_name: string;
+  origin: "pilot" | "owner_request";
+  state: "active" | "used" | "revoked" | "expired";
+  expires_at: string | null;
+  used_at: string | null;
+  created_at: string;
+};
+
+export type IssuedCode = PairingCode & { code: string; send_to?: string | null };
+
+export type Job = {
+  id: string;
+  source_id: string;
+  source_name: string;
+  status: string;
+  counts: Record<string, number>;
+  total_pages: number;
+  total_failed_urls: number;
+  has_instruction: boolean;
+  last_error: string | null;
+  queued_at: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  created_at: string;
+};
+
+export type Target = {
+  id: string;
+  url: string;
+  status: string;
+  attempts_made: number;
+  origin: string | null;
+  updated_at: string;
+};
+
+export type Attempt = {
+  id: string;
+  target_id: string;
+  device_id: string;
+  device_name: string;
+  url: string;
+  number: number;
+  retry_of: string | null;
+  status: string;
+  http_status: number | null;
+  egress_ip: string | null;
+  started_at: string;
+  finished_at: string | null;
+  error: string | null;
+  kind: string;
+  bytes_in: number | null;
+  bytes_out: number | null;
+  navigations_seen: number | null;
+};
+
+export type JobDetail = Job & { targets: Target[]; attempts: Attempt[] };
+
+export type PageRecord = {
+  id: string;
+  job_id: string;
+  attempt_id: string;
+  device_id: string;
+  url: string;
+  final_url: string | null;
+  http_status: number | null;
+  error: string | null;
+  fetched_at: string;
+  content_hash: string | null;
+  size_bytes: number | null;
+};
+
+export type RateRule = {
+  id: string;
+  scope: "host" | "registrable_domain";
+  name: string;
+  min_interval_ms: number;
+  max_concurrency: number;
+};
+
+export type Source = {
+  id: string;
+  name: string;
+  base_url: string;
+  instruction: {
+    bundle_id: string;
+    sha256: string;
+    version: number;
+    entrypoint: string;
+    params?: Record<string, unknown>;
+  } | null;
+  block_policy: string;
+  total_runs: number;
+  last_run_at: string | null;
+  last_run_status: string | null;
+  created_at: string;
+  archived_at: string | null;
+  rate_rules: RateRule[];
+  warnings: { rule_id: string; kind: string; message?: string }[];
+};
+
+export type Bundle = {
+  id: string;
+  name: string;
+  version: number;
+  sha256: string;
+  size_bytes: number;
+  manifest: {
+    entrypoint: string;
+    python_version?: string;
+    packages?: string[];
+    allowed_hosts: string[];
+    needs_browser?: boolean;
+    limits: {
+      memory_mb: number;
+      cpus: number;
+      pids: number;
+      timeout_s: number;
+      output_bytes?: number;
+    };
+  };
+  signing_key_fingerprint: string;
+  expires_at: string | null;
+  created_at: string;
+};
+
+export type HostState = {
+  host: string;
+  egress_ip: string;
+  state: "backing_off" | "blocked" | "healthy";
+  backoff_until: string | null;
+};
+
+export type TrailEvent = {
+  id: string;
+  at: string;
+  actor_type: string;
+  actor_id: string | null;
+  action: string;
+  object_type: string | null;
+  object_id: string | null;
+  detail: Record<string, unknown>;
+};
+
+export class ApiError extends Error {
+  constructor(
+    public status: number,
+    public code: string,
+    message: string,
+    public details: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+let csrf = "";
+let onSignedOut = () => {};
+export const whenSignedOut = (handler: () => void) => {
+  onSignedOut = handler;
+};
+export const signedOut = () => onSignedOut();
+
+export const errorText = (problem: unknown) =>
+  problem instanceof Error ? problem.message : "Something went wrong.";
+
+/** Field-level problems the server sends on a 400, as readable lines. */
+export function fieldProblems(problem: unknown): string[] {
+  if (!(problem instanceof ApiError)) return [];
+  const fields = problem.details?.fields;
+  if (!Array.isArray(fields)) return [];
+  return fields.map((f) => `${f.field}: ${f.problem}`);
+}
+
+const TIMEOUT_MS = 20_000;
+const sleep = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms));
+
+/** Identical reads that overlap share one request: a burst of live changes asks once. */
+const reading = new Map<string, Promise<unknown>>();
+
+async function send<T>(method: string, path: string, body?: unknown): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (body !== undefined) headers["Content-Type"] = "application/json";
+  if (method !== "GET" && csrf) headers["X-CSRF-Token"] = csrf;
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method,
+      headers,
+      credentials: "same-origin",
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+  } catch (problem) {
+    const slow = problem instanceof DOMException && problem.name === "TimeoutError";
+    throw new ApiError(
+      0,
+      slow ? "timeout" : "unreachable",
+      slow ? "The server took too long to answer." : "The server cannot be reached.",
+    );
+  }
+  if (!response.ok) {
+    const error = (await response.json().catch(() => null))?.error;
+    if (response.status === 401 && path !== "/auth/login") onSignedOut();
+    const wait = response.headers.get("Retry-After");
+    throw new ApiError(
+      response.status,
+      error?.code ?? "unknown",
+      (error?.message ?? `HTTP ${response.status}`) + (wait ? ` Try again in ${wait} seconds.` : ""),
+      { ...(error?.details ?? {}), retry_after: wait ? Number(wait) : undefined },
+    );
+  }
+  const data = response.status === 204 ? undefined : await response.json();
+  if (data?.csrf_token) csrf = data.csrf_token;
+  return data as T;
+}
+
+/** A read worth repeating: the network dropped or the server was briefly unavailable. */
+const transient = (problem: unknown) =>
+  problem instanceof ApiError && (problem.status === 0 || [502, 503, 504].includes(problem.status));
+
+export function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
+  if (method !== "GET") return send<T>(method, path, body);
+  const shared = reading.get(path);
+  if (shared) return shared as Promise<T>;
+  const read = (async () => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await send<T>(method, path);
+      } catch (problem) {
+        // Reads are safe to repeat. Two quick retries hide a blip; a real outage still shows.
+        if (attempt >= 2 || !transient(problem)) throw problem;
+        await sleep(400 * 3 ** attempt);
+      }
+    }
+  })().finally(() => reading.delete(path));
+  reading.set(path, read);
+  return read;
+}
+
+const toBase64 = (text: string) =>
+  btoa(Array.from(new TextEncoder().encode(text), (b) => String.fromCharCode(b)).join(""));
+
+/** Upload an archive with its signature file, as the raw request body. */
+export async function uploadBundle(name: string, archive: File, signature: string): Promise<Bundle> {
+  let response: Response;
+  try {
+    response = await fetch("/api/bundles", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/zip",
+        "X-CSRF-Token": csrf,
+        "X-Vahak-Bundle-Name": encodeURIComponent(name),
+        "X-Vahak-Signature": toBase64(signature),
+      },
+      body: archive,
+    });
+  } catch {
+    throw new ApiError(0, "unreachable", "The server cannot be reached.");
+  }
+  const data = await response.json().catch(() => null);
+  if (!response.ok) {
+    throw new ApiError(
+      response.status,
+      data?.error?.code ?? "unknown",
+      data?.error?.message ?? `HTTP ${response.status}`,
+      data?.error?.details ?? {},
+    );
+  }
+  return data as Bundle;
+}
