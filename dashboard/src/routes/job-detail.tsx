@@ -1,0 +1,647 @@
+import { useMemo, useState } from "react";
+import { Link, useNavigate, useParams } from "react-router";
+import { download, toCsv } from "@/lib/download";
+import { AlertTriangle, ArrowLeft, Download, Pause, Play, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
+import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
+import { ErrorState, Figure, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import { StatusBadge } from "@/components/app/status";
+import { CountBar, PaceRibbon } from "@/components/app/visuals";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { Textarea } from "@/components/ui/textarea";
+import {
+  api,
+  ApiError,
+  errorText,
+  fieldProblems,
+  type Attempt,
+  type Device,
+  type HostState,
+  type JobDetail as JobDetailData,
+  type PageRecord,
+  type Target,
+} from "@/lib/api";
+import { meaningOf } from "@/lib/meanings";
+import { isType, useQuery } from "@/lib/query";
+import { toast } from "@/lib/toast";
+import { absolute, attemptMs, bytes, duration, hostOf, plural, shortHash, words } from "@/lib/utils";
+
+type Pane = "targets" | "attempts" | "pages";
+type TargetFilter = "all" | "pending" | "running" | "succeeded" | "failed" | "ignored";
+
+const ENDED = ["completed", "partially_completed", "aborted"];
+
+export function JobDetail() {
+  const { id = "" } = useParams();
+  const navigate = useNavigate();
+  const [pane, setPane] = useState<Pane>("targets");
+  const [aborting, setAborting] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const { busy, run } = useAction();
+
+  const { data, error, loading, reload } = useQuery(
+    `job:${id}`,
+    async () => {
+      const [job, devices, hosts] = await Promise.all([
+        api<JobDetailData>("GET", `/jobs/${id}`),
+        api<{ devices: Device[] }>("GET", "/devices"),
+        api<{ entries: HostState[] }>("GET", "/rate-state"),
+      ]);
+      return { job, devices: devices.devices, hosts: hosts.entries };
+    },
+    { on: (c) => (c.type === "job" && c.id === id) || c.type === "device" || c.type === "source", every: 30_000 },
+  );
+
+  const back = (
+    <Link to="/jobs" className="mb-2 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
+      <ArrowLeft className="size-3.5" /> Jobs
+    </Link>
+  );
+
+  if (error && !data) {
+    const missing = error instanceof ApiError && error.status === 404;
+    return (
+      <>
+        <PageHeader title={missing ? "No such job" : "Job"} back={back} />
+        {missing ? <p className="text-sm text-muted-foreground">The address may be wrong.</p> : <ErrorState error={error} retry={reload} />}
+      </>
+    );
+  }
+  if (loading || !data) {
+    return (
+      <>
+        <PageHeader title="Job" back={back} />
+        <LoadingRows />
+      </>
+    );
+  }
+
+  const { job, devices, hosts } = data;
+  const act = (path: string, done: string) => async () => {
+    await run(() => api("POST", `/jobs/${job.id}/${path}`), done);
+    void reload();
+  };
+  const pending = (job.counts.pending ?? 0) + (job.counts.running ?? 0);
+  const failed = job.counts.failed ?? 0;
+  const usable = devices.filter((d) => d.status === "paired" && d.online && !d.paused && d.sandbox_status === "ok");
+  const hostsInJob = new Set(job.targets.filter((t) => t.status === "pending" || t.status === "running").map((t) => hostOf(t.url)));
+  const waitingOn = hosts.filter((h) => hostsInJob.has(h.host));
+  const stalled = (job.status === "queued" || job.status === "running") && pending > 0 && usable.length === 0;
+  const live = ["queued", "running"].includes(job.status);
+
+  return (
+    <>
+      <PageHeader
+        back={back}
+        title={
+          <span className="flex flex-wrap items-center gap-3">
+            <Link to={`/sources/${job.source_id}`} className="underline-offset-4 hover:underline">
+              {job.source_name}
+            </Link>
+            <StatusBadge value={job.status} />
+          </span>
+        }
+        description={
+          <>
+            Created <Ago value={job.created_at} />
+            {job.started_at && (
+              <>
+                , started <Ago value={job.started_at} />
+              </>
+            )}
+            {job.finished_at && (
+              <>
+                , ended <Ago value={job.finished_at} />
+              </>
+            )}
+            <span className="mono ml-2 text-xs">{job.id.slice(0, 8)}</span>
+          </>
+        }
+        actions={
+          <>
+            {job.status === "prepared" && (
+              <WriteButton disabled={busy} onClick={act("start", "Job started.")}>
+                <Play /> Start
+              </WriteButton>
+            )}
+            {live && (
+              <WriteButton variant="outline" disabled={busy} onClick={act("pause", "Job paused.")}>
+                <Pause /> Pause
+              </WriteButton>
+            )}
+            {job.status === "paused" && (
+              <WriteButton disabled={busy} onClick={act("resume", "Job resumed.")}>
+                <Play /> Resume
+              </WriteButton>
+            )}
+            {!ENDED.includes(job.status) && (
+              <WriteButton variant="outline" onClick={() => setAborting(true)}>
+                <Square /> Abort
+              </WriteButton>
+            )}
+          </>
+        }
+      />
+
+      <div className="mb-6 flex flex-col gap-3">
+        {job.last_error && (
+          <Alert variant="bad">
+            <AlertTriangle />
+            <AlertTitle>{words(job.last_error)}</AlertTitle>
+            <AlertDescription>{meaningOf(job.last_error) ?? "The last attempt ended with this error."}</AlertDescription>
+          </Alert>
+        )}
+        {stalled && (
+          <Alert variant="warn">
+            <AlertTriangle />
+            <AlertTitle>No device can take these pages right now</AlertTitle>
+            <AlertDescription>
+              None is online, unpaused and past its sandbox check. The job waits.{" "}
+              <Link to="/devices" className="underline underline-offset-4">
+                See devices
+              </Link>
+            </AlertDescription>
+          </Alert>
+        )}
+        {waitingOn.length > 0 && (
+          <Alert variant="warn">
+            <AlertTriangle />
+            <AlertTitle>
+              Waiting on {waitingOn.map((h) => h.host).join(", ")}
+            </AlertTitle>
+            <AlertDescription>
+              {waitingOn.some((h) => h.state === "blocked")
+                ? "The site keeps refusing a device, so those pages wait until the block ends or you lift it."
+                : "The site asked a device to slow down, so those pages wait out the pause."}{" "}
+              <Link to="/hosts" className="underline underline-offset-4">
+                See hosts
+              </Link>
+            </AlertDescription>
+          </Alert>
+        )}
+        {job.status === "partially_completed" && (
+          <Alert variant="warn">
+            <AlertTriangle />
+            <AlertTitle>{plural(failed, "page")} failed</AlertTitle>
+            <AlertDescription>
+              Nothing retries by itself, because every retry is another request to the site. Below, retry
+              them, ignore them, or move them to a new job.
+            </AlertDescription>
+          </Alert>
+        )}
+        {job.status === "paused" && (
+          <Alert>
+            <AlertTitle>Paused</AlertTitle>
+            <AlertDescription>The page a device is fetching finishes. No new pages are handed out until you resume.</AlertDescription>
+          </Alert>
+        )}
+      </div>
+
+      <div className="mb-8 grid gap-8 sm:grid-cols-[1fr_auto]">
+        <CountBar counts={job.counts} />
+        <div className="flex gap-8">
+          <Figure value={job.total_pages.toLocaleString()} label="pages fetched" />
+          <Figure value={job.attempts.length.toLocaleString()} label="requests made" hint={job.attempts.length >= 500 ? "newest 500" : undefined} />
+        </div>
+      </div>
+
+      {job.attempts.length > 0 && (
+        <Section
+          title="Pace"
+          description="Each tick is one request, at the moment it started. The gaps are the wait the server enforced between requests."
+        >
+          <PaceRibbon attempts={job.attempts} live={live} />
+        </Section>
+      )}
+
+      <Section
+        actions={
+          <Tabs value={pane} onValueChange={(v) => setPane(v as Pane)}>
+            <TabsList>
+              <TabsTrigger value="targets">Pages {job.targets.length.toLocaleString()}</TabsTrigger>
+              <TabsTrigger value="attempts">Requests {job.attempts.length.toLocaleString()}</TabsTrigger>
+              <TabsTrigger value="pages">Fetched {job.total_pages.toLocaleString()}</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        }
+      >
+        {pane === "targets" && (
+          <Targets job={job} onAdd={() => setAdding(true)} onChanged={reload} onSplit={(next) => navigate(`/jobs/${next}`)} />
+        )}
+        {pane === "attempts" && <Attempts attempts={job.attempts} />}
+        {pane === "pages" && <Pages jobId={job.id} />}
+      </Section>
+
+      <Confirm
+        open={aborting}
+        onOpenChange={setAborting}
+        title="Abort this job?"
+        confirm="Abort job"
+        destructive
+        onConfirm={async () => {
+          await act("abort", "Job aborted.")();
+        }}
+      >
+        Pages that have not been fetched are dropped, and a request in flight is stopped where it can
+        be. Pages already fetched stay.
+      </Confirm>
+      <AddPages jobId={job.id} open={adding} onOpenChange={setAdding} onAdded={reload} />
+    </>
+  );
+}
+
+function Targets({
+  job,
+  onAdd,
+  onChanged,
+  onSplit,
+}: {
+  job: JobDetailData;
+  onAdd: () => void;
+  onChanged: () => void;
+  onSplit: (jobId: string) => void;
+}) {
+  const [filter, setFilter] = useState<TargetFilter>("all");
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [ignoring, setIgnoring] = useState(false);
+  const { busy, run } = useAction();
+
+  const shown = useMemo(
+    () => (filter === "all" ? job.targets : job.targets.filter((t) => t.status === filter)),
+    [job.targets, filter],
+  );
+  const failedPicked = [...picked].filter((id) => job.targets.find((t) => t.id === id)?.status === "failed");
+  const retryable = [...picked].filter((id) => ["failed", "blocked"].includes(job.targets.find((t) => t.id === id)?.status ?? ""));
+  const failed = job.counts.failed ?? 0;
+  const canAdd = job.status !== "aborted";
+  const FILTERS: TargetFilter[] = ["all", "pending", "running", "succeeded", "failed", "ignored"];
+
+  const toggle = (id: string, on: boolean) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  const clear = () => setPicked(new Set());
+
+  async function retry(ids: string[] | null) {
+    const result = await run(
+      () => api("POST", `/jobs/${job.id}/retry-failed`, { target_ids: ids }),
+      ids ? `Retrying ${plural(ids.length, "page")}.` : "Retrying every failed page.",
+    );
+    if (result !== undefined || true) {
+      clear();
+      onChanged();
+    }
+  }
+
+  return (
+    <>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap gap-1.5">
+          {FILTERS.filter((f) => f === "all" || (job.counts[f] ?? 0) > 0).map((f) => (
+            <Button key={f} size="sm" variant={filter === f ? "secondary" : "ghost"} onClick={() => setFilter(f)}>
+              {f === "all" ? "All" : words(f)} {f === "all" ? job.targets.length : job.counts[f]}
+            </Button>
+          ))}
+        </div>
+        {canAdd && (
+          <WriteButton variant="outline" size="sm" onClick={onAdd}>
+            <Plus /> Add pages
+          </WriteButton>
+        )}
+      </div>
+
+      {(failed > 0 || picked.size > 0) && job.status !== "aborted" && job.status !== "prepared" && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm">
+          <span className="mr-2">
+            {picked.size > 0 ? `${picked.size} selected` : `${plural(failed, "page")} failed`}
+          </span>
+          {picked.size === 0 && failed > 0 && (
+            <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => retry(null)}>
+              <RotateCcw /> Retry all failed
+            </WriteButton>
+          )}
+          {retryable.length > 0 && (
+            <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => retry(retryable)}>
+              <RotateCcw /> Retry selected
+            </WriteButton>
+          )}
+          {failedPicked.length > 0 && (
+            <>
+              <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => setIgnoring(true)}>
+                Ignore selected
+              </WriteButton>
+              <WriteButton
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                onClick={async () => {
+                  const next = await run(
+                    () => api<{ id: string }>("POST", `/jobs/${job.id}/split-failed`, { target_ids: failedPicked }),
+                    "Moved them to a new job.",
+                  );
+                  clear();
+                  onChanged();
+                  if (next) onSplit(next.id);
+                }}
+              >
+                Move to a new job
+              </WriteButton>
+            </>
+          )}
+          {picked.size > 0 && (
+            <Button size="sm" variant="ghost" onClick={clear}>
+              Clear
+            </Button>
+          )}
+        </div>
+      )}
+
+      {shown.length === 0 ? (
+        <p className="text-sm text-muted-foreground">No pages in this view.</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead className="w-8" />
+              <TableHead>Page</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead className="text-right">Requests</TableHead>
+              <TableHead>Changed</TableHead>
+              <TableHead className="w-10" />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {shown.slice(0, 500).map((t: Target) => {
+              const selectable = ["failed", "blocked"].includes(t.status);
+              return (
+                <TableRow key={t.id}>
+                  <TableCell>
+                    {selectable && (
+                      <Checkbox
+                        aria-label={`Select ${t.url}`}
+                        checked={picked.has(t.id)}
+                        onCheckedChange={(on) => toggle(t.id, Boolean(on))}
+                      />
+                    )}
+                  </TableCell>
+                  <TableCell className="max-w-md">
+                    <span className="block truncate" title={t.url}>
+                      {t.url}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    <StatusBadge value={t.status} />
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{t.attempts_made}</TableCell>
+                  <TableCell>
+                    <Ago value={t.updated_at} />
+                  </TableCell>
+                  <TableCell>
+                    {t.status === "pending" && t.attempts_made === 0 && (
+                      <WriteButton
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Remove ${t.url}`}
+                        disabled={busy}
+                        onClick={async () => {
+                          await run(() => api("DELETE", `/jobs/${job.id}/targets/${t.id}`), "Removed.");
+                          onChanged();
+                        }}
+                      >
+                        <Trash2 />
+                      </WriteButton>
+                    )}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+      {shown.length > 500 && (
+        <p className="mt-2 text-xs text-muted-foreground">Showing the first 500 of {shown.length.toLocaleString()}.</p>
+      )}
+
+      <Confirm
+        open={ignoring}
+        onOpenChange={setIgnoring}
+        title={`Ignore ${plural(failedPicked.length, "failed page")}?`}
+        confirm="Ignore them"
+        onConfirm={async () => {
+          await run(() => api("POST", `/jobs/${job.id}/ignore-failed`, { target_ids: failedPicked }), "Ignored.");
+          clear();
+          onChanged();
+        }}
+      >
+        They stop counting as failures, and the job can finish. They are kept in the list as ignored.
+      </Confirm>
+    </>
+  );
+}
+
+function Attempts({ attempts }: { attempts: Attempt[] }) {
+  const [limit, setLimit] = useState(100);
+  if (attempts.length === 0) return <p className="text-sm text-muted-foreground">No requests yet.</p>;
+  return (
+    <>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Started</TableHead>
+            <TableHead>Page</TableHead>
+            <TableHead>Device</TableHead>
+            <TableHead>Result</TableHead>
+            <TableHead className="text-right">Time</TableHead>
+            <TableHead className="text-right">Received</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {attempts.slice(0, limit).map((a) => (
+            <TableRow key={a.id}>
+              <TableCell>
+                <Ago value={a.started_at} />
+              </TableCell>
+              <TableCell className="max-w-72">
+                <span className="block truncate" title={a.url}>
+                  {a.url}
+                </span>
+                {a.number > 1 && <span className="text-xs text-muted-foreground">attempt {a.number}</span>}
+              </TableCell>
+              <TableCell>{a.device_name}</TableCell>
+              <TableCell className="max-w-72 whitespace-normal">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <StatusBadge value={a.status} />
+                  {a.http_status != null && <span className="tabular-nums">HTTP {a.http_status}</span>}
+                </span>
+                {a.error && (
+                  <span className="mt-0.5 block text-xs text-muted-foreground">
+                    {meaningOf(a.error) ?? words(a.error)}
+                  </span>
+                )}
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{duration(attemptMs(a))}</TableCell>
+              <TableCell className="text-right tabular-nums">{bytes(a.bytes_in)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+      {attempts.length > limit && (
+        <Button variant="ghost" size="sm" className="mt-2" onClick={() => setLimit((n) => n + 200)}>
+          Show more
+        </Button>
+      )}
+    </>
+  );
+}
+
+function exportPages(jobId: string, pages: PageRecord[], format: "csv" | "json") {
+  const name = `vahak-job-${jobId.slice(0, 8)}-pages`;
+  if (format === "json") return download(`${name}.json`, JSON.stringify(pages, null, 2), "application/json");
+  const columns = ["url", "final_url", "http_status", "error", "size_bytes", "content_hash", "fetched_at"] as const;
+  download(`${name}.csv`, toCsv([...columns], pages.map((p) => columns.map((c) => p[c]))), "text/csv");
+}
+
+function Pages({ jobId }: { jobId: string }) {
+  const { data, error, loading, reload } = useQuery(
+    `pages:${jobId}`,
+    () => api<{ pages: PageRecord[] }>("GET", `/pages?job_id=${jobId}`),
+    { on: (c) => c.type === "job" && c.id === jobId },
+  );
+  if (error && !data) return <ErrorState error={error} retry={reload} />;
+  if (loading && !data) return <LoadingRows rows={3} />;
+  const pages = data?.pages ?? [];
+  return (
+    <>
+      <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
+        <p className="max-w-prose text-sm text-muted-foreground">
+          What the server knows about each page: status, size and a hash of the content. The page itself
+          stays on the Vahan that fetched it.
+        </p>
+        {pages.length > 0 && (
+          <div className="flex gap-2">
+            <Button variant="outline" size="sm" onClick={() => exportPages(jobId, pages, "csv")}>
+              <Download /> CSV
+            </Button>
+            <Button variant="outline" size="sm" onClick={() => exportPages(jobId, pages, "json")}>
+              <Download /> JSON
+            </Button>
+          </div>
+        )}
+      </div>
+      {pages.length === 0 ? (
+        <p className="text-sm text-muted-foreground">Nothing fetched yet.</p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Page</TableHead>
+              <TableHead>Status</TableHead>
+              <TableHead className="text-right">Size</TableHead>
+              <TableHead>Content hash</TableHead>
+              <TableHead>Fetched</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {pages.map((p) => (
+              <TableRow key={p.id}>
+                <TableCell className="max-w-md">
+                  <span className="block truncate" title={p.final_url ?? p.url}>
+                    {p.final_url && p.final_url !== p.url ? `${p.url} → ${p.final_url}` : p.url}
+                  </span>
+                </TableCell>
+                <TableCell>
+                  {p.http_status != null ? <span className="tabular-nums">HTTP {p.http_status}</span> : "—"}
+                  {p.error && <span className="ml-2 text-xs text-muted-foreground">{words(p.error)}</span>}
+                </TableCell>
+                <TableCell className="text-right tabular-nums">{bytes(p.size_bytes)}</TableCell>
+                <TableCell className="mono" title={p.content_hash ?? undefined}>
+                  {p.content_hash ? shortHash(p.content_hash) : "—"}
+                </TableCell>
+                <TableCell title={absolute(p.fetched_at)}>
+                  <Ago value={p.fetched_at} />
+                </TableCell>
+              </TableRow>
+            ))}
+          </TableBody>
+        </Table>
+      )}
+    </>
+  );
+}
+
+function AddPages({
+  jobId,
+  open,
+  onOpenChange,
+  onAdded,
+}: {
+  jobId: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onAdded: () => void;
+}) {
+  const [text, setText] = useState("");
+  const [problems, setProblems] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+  const urls = text.split("\n").map((l) => l.trim()).filter(Boolean);
+
+  async function submit() {
+    setBusy(true);
+    setProblems([]);
+    try {
+      const { added } = await api<{ added: number }>("POST", `/jobs/${jobId}/targets`, { urls });
+      toast.done(added === urls.length ? `Added ${plural(added, "page")}.` : `Added ${plural(added, "page")}; the rest were already in the job.`);
+      setText("");
+      onAdded();
+      onOpenChange(false);
+    } catch (problem) {
+      const fields = fieldProblems(problem);
+      setProblems(fields.length ? fields : [errorText(problem)]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Add pages</DialogTitle>
+          <DialogDescription>One address per line. Addresses already in the job are skipped.</DialogDescription>
+        </DialogHeader>
+        <Textarea
+          aria-label="Pages to add, one address per line"
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          spellCheck={false}
+          className="min-h-32 font-mono text-xs"
+          autoFocus
+        />
+        {problems.map((p) => (
+          <p key={p} role="alert" className="text-sm text-bad">
+            {p}
+          </p>
+        ))}
+        <DialogFooter>
+          <Button disabled={busy || urls.length === 0} onClick={submit}>
+            Add {plural(urls.length, "page")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
