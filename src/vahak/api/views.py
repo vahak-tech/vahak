@@ -1,0 +1,214 @@
+"""What the dashboard sees. No view ever includes a hash, a token or a stored code."""
+
+from datetime import timedelta
+
+from vahak.ids import utcnow
+from vahak.models import (
+    Attempt,
+    Device,
+    Event,
+    Job,
+    JobTarget,
+    Page,
+    PairingCode,
+    Source,
+    SourceRateLimit,
+)
+from vahak.services import jobs, pairing
+
+RISKY_INTERVAL_MS = 1000
+
+
+def pick(row, *names: str) -> dict:
+    return {name: getattr(row, name) for name in names}
+
+
+def device(
+    row: Device, *, online_after: timedelta, connected: bool, paused: bool, current: dict | None
+) -> dict:
+    # Offline is computed from the last contact, never stored.
+    online = (
+        row.status == "paired"
+        and row.last_seen_at is not None
+        and utcnow() - row.last_seen_at <= online_after
+    )
+    return {
+        **pick(
+            row,
+            "id",
+            "name",
+            "status",
+            "platform",
+            "vahan_version",
+            "protocol_version",
+            "egress_ip",
+            "last_seen_at",
+            "sandbox_status",
+            "pinned_key_fingerprint",
+            "purge_mode",
+            "paired_at",
+            "revoked_at",
+            "created_at",
+        ),
+        "online": online,
+        "stream_open": connected,
+        "paused": paused,
+        "current": current,
+        "owner": {"name": row.owner_name, "contact": row.owner_contact, "note": row.owner_note},
+        "capabilities": row.capabilities or {},
+    }
+
+
+def pairing_code(row: PairingCode, device_name: str) -> dict:
+    if row.used_at:
+        state = "used"
+    elif row.revoked_at:
+        state = "revoked"
+    elif not pairing.code_is_live(row):
+        state = "expired"
+    else:
+        state = "active"
+    return {
+        **pick(row, "id", "device_id", "origin", "expires_at", "used_at", "created_at"),
+        "device_name": device_name,
+        "state": state,
+    }
+
+
+def pairing_request(row: Device) -> dict:
+    return {
+        "id": row.id,
+        "device_name": row.name,
+        "platform": row.platform,
+        "vahan_version": row.vahan_version,
+        "ip": row.egress_ip,
+        "requested_at": row.created_at,
+        "owner": {"name": row.owner_name, "contact": row.owner_contact, "note": row.owner_note},
+    }
+
+
+def rule_warnings(rules: list[SourceRateLimit]) -> list[dict]:
+    """Shown by default and dismissible. Nothing is blocked."""
+    warnings = []
+    for rule in rules:
+        if rule.min_interval_ms < RISKY_INTERVAL_MS:
+            warnings.append(
+                {
+                    "rule_id": rule.id,
+                    "kind": "short_interval",
+                    "message": f"{rule.name}: less than 1 second between requests "
+                    "is likely to get your connection refused.",
+                }
+            )
+        if rule.max_concurrency > 1:
+            warnings.append(
+                {
+                    "rule_id": rule.id,
+                    "kind": "concurrency",
+                    "message": f"{rule.name}: more than one request at a time from "
+                    "one IP is harder on the site.",
+                }
+            )
+    return warnings
+
+
+def rate_rule(row: SourceRateLimit) -> dict:
+    return pick(row, "id", "scope", "name", "min_interval_ms", "max_concurrency")
+
+
+def source(row: Source, rules: list[SourceRateLimit]) -> dict:
+    rules = sorted(rules, key=lambda r: (r.scope, r.name))
+    return {
+        **pick(
+            row,
+            "id",
+            "name",
+            "base_url",
+            "instruction",
+            "block_policy",
+            "total_runs",
+            "last_run_at",
+            "last_run_status",
+            "created_at",
+            "archived_at",
+        ),
+        "rate_rules": [rate_rule(r) for r in rules],
+        "warnings": rule_warnings(rules),
+    }
+
+
+def job(row: Job, source_name: str, counts: dict[str, int]) -> dict:
+    # A reopened job keeps its first finished_at in the database, but is not finished.
+    ended = row.status in jobs.TERMINAL
+    return {
+        **pick(
+            row,
+            "id",
+            "source_id",
+            "status",
+            "start_mode",
+            "queued_at",
+            "started_at",
+            "total_pages",
+            "total_failed_urls",
+            "last_error",
+            "created_at",
+        ),
+        "parent_job_id": str(row.parent_job_id) if row.parent_job_id else None,
+        "finished_at": row.finished_at if ended else None,
+        "has_instruction": row.instruction is not None,
+        "source_name": source_name,
+        "counts": counts,
+    }
+
+
+def target(row: JobTarget) -> dict:
+    return pick(row, "id", "url", "status", "attempts_made", "origin", "updated_at")
+
+
+def attempt(row: Attempt, url: str, device_name: str) -> dict:
+    return {
+        **pick(
+            row,
+            "id",
+            "target_id",
+            "device_id",
+            "number",
+            "retry_of",
+            "status",
+            "http_status",
+            "egress_ip",
+            "started_at",
+            "finished_at",
+            "error",
+            "kind",
+            "bytes_in",
+            "bytes_out",
+            "navigations_seen",
+        ),
+        "url": url,
+        "device_name": device_name,
+    }
+
+
+def page(row: Page) -> dict:
+    return pick(
+        row,
+        "id",
+        "job_id",
+        "attempt_id",
+        "device_id",
+        "url",
+        "final_url",
+        "http_status",
+        "error",
+        "fetched_at",
+        "content_hash",
+        "size_bytes",
+    )
+
+
+def event(row: Event) -> dict:
+    return pick(
+        row, "id", "at", "actor_type", "actor_id", "action", "object_type", "object_id", "detail"
+    )

@@ -1,0 +1,283 @@
+"""Attempt results: idempotent, and where politeness signals reach shared state."""
+
+from dataclasses import dataclass
+from datetime import datetime
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vahak.api.errors import not_found
+from vahak.models import Attempt, Device, Job, JobTarget, Page, PageCopy
+from vahak.services import jobs, rate_limits, trail
+from vahak.services.access import get_owned, owned
+from vahak.services.grants import count_usage
+from vahak.services.rate_limits import RateMemory
+from vahak.services.urls import host_of
+from vahak_protocol.jobs import (
+    ERROR_BUNDLE_REJECTED,
+    ERROR_EXTRA_NAVIGATION,
+    ERROR_ROBOTS_UNAVAILABLE,
+    ERROR_SANDBOX_UNSAFE,
+    VOIDING_ERRORS,
+    AttemptResultRequest,
+    AttemptResultResponse,
+    ResultStatus,
+    Signal,
+)
+from vahak_protocol.sync import PageRecord
+
+REFUSALS = (429, 503)
+# While robots.txt cannot be read the host waits this long at least, which is also how
+# long a Vahan remembers the failure. An endpoint is given up after this many tries.
+ROBOTS_WAIT_S = 300
+MAX_ROBOTS_TRIES = 3
+
+
+@dataclass(frozen=True)
+class Outcome:
+    response: AttemptResultResponse
+    job_id: UUID
+    source_id: UUID | None = None  # set when the source's state changed
+    follow_up_job_id: UUID | None = None
+    follow_up_nudge: bool = False
+    lost: bool = False  # the caller answers 409 after the page has been committed
+
+
+async def _page_of(session: AsyncSession, org_id: UUID, attempt_id: UUID) -> UUID | None:
+    page = await session.scalar(owned(Page, org_id).where(Page.attempt_id == attempt_id))
+    return page.id if page else None
+
+
+def _hosts(url: str, record: PageRecord | None) -> list[str]:
+    """The host that was granted and, after a redirect to another, the one that answered."""
+    hosts = [host_of(url)]
+    if record and record.final_url:
+        try:
+            answered = host_of(record.final_url)
+        except ValueError:
+            return hosts
+        if answered and answered not in hosts:
+            hosts.append(answered)
+    return hosts
+
+
+async def _robots_tries(session: AsyncSession, org_id: UUID, target_id: UUID) -> int:
+    return await session.scalar(
+        select(func.count())
+        .select_from(Attempt)
+        .where(
+            Attempt.org_id == org_id,
+            Attempt.target_id == target_id,
+            Attempt.error == ERROR_ROBOTS_UNAVAILABLE,
+        )
+    )
+
+
+async def _store_page(session: AsyncSession, attempt: Attempt, record: PageRecord) -> UUID:
+    existing = await session.scalar(
+        owned(Page, attempt.org_id).where(
+            (Page.attempt_id == attempt.id)
+            | ((Page.device_id == attempt.device_id) & (Page.client_uid == record.uid))
+        )
+    )
+    if existing:
+        return existing.id
+    page = Page(
+        org_id=attempt.org_id,
+        job_id=attempt.job_id,
+        attempt_id=attempt.id,
+        device_id=attempt.device_id,
+        client_uid=record.uid,
+        url=record.url,
+        final_url=record.final_url,
+        http_status=record.http_status,
+        error=record.error,
+        fetched_at=record.fetched_at,
+        content_hash=record.content_hash,
+        size_bytes=record.size_bytes,
+    )
+    session.add(page)
+    await session.flush()
+    if record.error is None:
+        # The bytes stay on the Vahan. This row says which one to ask.
+        session.add(
+            PageCopy(
+                org_id=attempt.org_id,
+                page_id=page.id,
+                location="device",
+                status="stored",
+                device_id=attempt.device_id,
+                size_bytes=record.size_bytes,
+                stored_at=record.fetched_at,
+            )
+        )
+    return page.id
+
+
+def _record_script_events(session, device, job, target, body) -> None:
+    """What a script did that the pilot should be able to see afterwards."""
+    refused = body.sandbox.refused_connections if body.sandbox else 0
+    if body.error == ERROR_EXTRA_NAVIGATION or refused:
+        action, detail = (
+            "unmetered_request",
+            {
+                "extra_navigation": body.error == ERROR_EXTRA_NAVIGATION,
+                "refused_connections": refused,
+                "refused_hosts": body.sandbox.refused_hosts if body.sandbox else [],
+            },
+        )
+    elif body.error in (ERROR_BUNDLE_REJECTED, ERROR_SANDBOX_UNSAFE):
+        action, detail = body.error, {}
+    else:
+        return
+    trail.record(
+        session,
+        device.org_id,
+        action,
+        actor_type="device",
+        actor_id=device.id,
+        object_type="job",
+        object_id=job.id,
+        url=target.url,
+        **detail,
+    )
+
+
+async def apply(
+    session: AsyncSession,
+    memory: RateMemory,
+    device: Device,
+    attempt_id: UUID,
+    body: AttemptResultRequest,
+    now: datetime,
+) -> Outcome:
+    attempt = await get_owned(session, Attempt, device.org_id, attempt_id)
+    if attempt.device_id != device.id:
+        raise not_found()
+
+    if attempt.status == "lost":
+        # Too late to change the attempt, but the work is kept.
+        page_id = (
+            await _store_page(session, attempt, body.page)
+            if body.page
+            else await _page_of(session, device.org_id, attempt.id)
+        )
+        return Outcome(AttemptResultResponse(page_id=page_id), attempt.job_id, lost=True)
+    if attempt.status != "running":
+        # A repeat gets the same answer and changes nothing.
+        return Outcome(
+            AttemptResultResponse(page_id=await _page_of(session, device.org_id, attempt.id)),
+            attempt.job_id,
+        )
+
+    job = await get_owned(session, Job, device.org_id, attempt.job_id)
+    target = await get_owned(session, JobTarget, device.org_id, attempt.target_id)
+    hosts = _hosts(target.url, body.page)
+    host = hosts[0]
+    egress = attempt.egress_ip
+    voided = body.status == ResultStatus.blocked and body.error in VOIDING_ERRORS
+    # "blocked" for any other reason made a request, so it is a failed, billed attempt.
+    status = (
+        "aborted"
+        if voided
+        else ("failed" if body.status == ResultStatus.blocked else body.status.value)
+    )
+    http_error = (
+        f"http_{body.http_status}" if body.http_status and body.http_status >= 400 else None
+    )
+
+    attempt.status, attempt.finished_at = status, now
+    attempt.http_status = body.http_status
+    attempt.error = body.error or http_error
+    attempt.kind = body.kind.value if body.kind else None
+    attempt.bytes_in, attempt.bytes_out = body.bytes_in, body.bytes_out
+    attempt.navigations_seen = body.navigations_seen
+
+    changed = False
+    if voided:
+        # No request was made, so it is not billed.
+        await count_usage(session, device.org_id, attempt.started_at, -1)
+        target.status = "blocked"
+        if body.error == ERROR_SANDBOX_UNSAFE:
+            # The device's lock failed its own test. Another device may take the endpoint.
+            target.status = "ignored" if job.status == "aborted" else "pending"
+            mine = await get_owned(session, Device, device.org_id, device.id)
+            mine.sandbox_status = "unsafe"
+        elif body.error == ERROR_ROBOTS_UNAVAILABLE:
+            # Not a refusal by the site's rules: the host waits and the endpoint stays.
+            wait = max(body.retry_after_s or 0, ROBOTS_WAIT_S)
+            wait = min(wait, rate_limits.BLOCK_AFTER_S)
+            await rate_limits.hold(session, memory, host, egress, wait, now)
+            changed = True
+            await session.flush()
+            if await _robots_tries(session, device.org_id, target.id) < MAX_ROBOTS_TRIES:
+                target.status = "ignored" if job.status == "aborted" else "pending"
+        trail.record(
+            session,
+            device.org_id,
+            body.error,
+            actor_type="device",
+            actor_id=device.id,
+            object_type="job",
+            object_id=job.id,
+            url=target.url,
+        )
+    elif status == "succeeded":
+        target.status = "failed" if http_error else "succeeded"
+    elif status == "failed":
+        target.status = "failed"
+    else:  # aborted
+        target.status = "ignored" if job.status == "aborted" else "pending"
+    if status == "failed":
+        job.last_error = attempt.error
+    _record_script_events(session, device, job, target, body)
+
+    page_id = await _store_page(session, attempt, body.page) if body.page and not voided else None
+    await session.flush()
+
+    if not voided:
+        await rate_limits.note_completed(session, hosts, egress, now)
+        too_long = (body.retry_after_s or 0) > rate_limits.BLOCK_AFTER_S
+        # After a redirect both wait: the one that refused, and the one that leads there.
+        if body.signal == Signal.blocked or too_long:
+            for name in hosts:
+                await rate_limits.block(session, name, egress)
+                trail.record(
+                    session,
+                    device.org_id,
+                    "host_blocked",
+                    actor_type="device",
+                    actor_id=device.id,
+                    object_type="source",
+                    object_id=job.source_id,
+                    host=name,
+                    egress_ip=egress,
+                )
+            changed = True
+        elif body.signal == Signal.rate_limited or body.http_status in REFUSALS:
+            for name in hosts:
+                await rate_limits.back_off(session, memory, name, egress, body.retry_after_s, now)
+            changed = True
+        elif status == "succeeded" and not http_error:
+            for name in hosts:
+                memory.refusals.pop((name, egress), None)
+    follow_up_id: UUID | None = None
+    follow_up_nudge = False
+    if not voided and body.extracted_endpoints:
+        added = await jobs.add_extracted_targets(session, job, attempt.id, body.extracted_endpoints)
+        if added is not None:
+            follow_up_id, follow_up_nudge = added[0].id, added[1]
+    await rate_limits.refresh_in_flight(session, egress, now)
+    await jobs.evaluate(session, job)
+    if follow_up_id is None and job.status != "aborted":
+        child = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
+        if child is not None and child.status in ("queued", "running"):
+            follow_up_id, follow_up_nudge = child.id, True
+    return Outcome(
+        AttemptResultResponse(page_id=page_id),
+        job.id,
+        source_id=job.source_id if changed else None,
+        follow_up_job_id=follow_up_id,
+        follow_up_nudge=follow_up_nudge,
+    )

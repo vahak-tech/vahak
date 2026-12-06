@@ -1,0 +1,838 @@
+"""The dashboard API under /api. The router-level guard covers every route in it."""
+
+import asyncio
+import base64
+from datetime import timedelta
+from urllib.parse import unquote
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Request, Response
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from sqlalchemy import select
+from sse_starlette import EventSourceResponse, ServerSentEvent
+
+from vahak.api import deps, views
+from vahak.api.deps import Admin, app_state
+from vahak.api.errors import ApiError, not_found
+from vahak.auth import sessions
+from vahak.ids import utcnow
+from vahak.models import (
+    Attempt,
+    Bundle,
+    Device,
+    DeviceCommand,
+    Event,
+    Job,
+    JobTarget,
+    Page,
+    PairingCode,
+    RateLimitState,
+    Source,
+    SourceRateLimit,
+)
+from vahak.services import (
+    bundles,
+    commands,
+    jobs,
+    pairing,
+    rate_limits,
+    source_state,
+    trail,
+)
+from vahak.services.access import get_owned, owned
+from vahak.services.nudge import job_available
+from vahak.services.psl import registrable_domain, to_ascii
+from vahak.services.urls import check_url, host_of
+from vahak_protocol.common import BlockPolicy, Scope, StartMode
+from vahak_protocol.errors import ErrorCode
+from vahak_protocol.sandbox import BUNDLE_SIGNATURE_HEADER, BundleRef
+
+router = APIRouter(prefix="/api", dependencies=[Depends(deps.admin)])
+Who = Depends(deps.admin)
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class NewPairingCode(Strict):
+    device_name: str = Field(min_length=1, max_length=100)
+
+
+def _checked_url(value: str) -> str:
+    return check_url(value)
+
+
+class NewSource(Strict):
+    name: str = Field(min_length=1, max_length=200)
+    base_url: str
+    block_policy: BlockPolicy = BlockPolicy.auto
+
+    _url = field_validator("base_url")(_checked_url)
+
+
+class SourceChange(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    bundle_id: UUID | None = None
+    params: dict | None = None
+    base_url: str | None = None
+    block_policy: BlockPolicy | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _url(cls, value):
+        return None if value is None else check_url(value)
+
+
+class RateRuleInput(Strict):
+    scope: Scope
+    name: str = Field(min_length=1, max_length=253)
+    min_interval_ms: int = Field(ge=0, le=3_600_000)
+    max_concurrency: int = Field(ge=1, le=20)
+
+
+class NewJob(Strict):
+    source_id: UUID
+    urls: list[str] = Field(default_factory=list, max_length=10_000)
+    start: bool = True
+    parent_job_id: UUID | None = None
+    start_mode: StartMode = StartMode.after_endpoints
+
+
+class NewTargets(Strict):
+    urls: list[str] = Field(min_length=1, max_length=10_000)
+
+
+class Chosen(Strict):
+    target_ids: list[UUID] | None = Field(default=None, max_length=10_000)
+
+
+class Unblock(Strict):
+    host: str = Field(min_length=1, max_length=253)
+    egress_ip: str = Field(min_length=1, max_length=80)
+
+
+# --- pairing -----------------------------------------------------------------
+
+
+@router.get("/pairing-codes")
+async def list_codes(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = await session.execute(
+            select(PairingCode, Device.name)
+            .join(
+                Device, (Device.org_id == PairingCode.org_id) & (Device.id == PairingCode.device_id)
+            )
+            .where(PairingCode.org_id == who.org_id)
+            .order_by(PairingCode.created_at.desc(), PairingCode.id.desc())
+        )
+        return {"codes": [views.pairing_code(code, name) for code, name in rows]}
+
+
+@router.post("/pairing-codes", status_code=201)
+async def create_code(body: NewPairingCode, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row, code = await pairing.admin_create(
+            session, state.keys, who.org_id, who.user.id, body.device_name.strip()
+        )
+        device = await get_owned(session, Device, who.org_id, row.device_id)
+        trail.record(
+            session,
+            who.org_id,
+            "pairing_code_created",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="device",
+            object_id=device.id,
+        )
+        # The only time the code is ever shown.
+        return {**views.pairing_code(row, device.name), "code": code}
+
+
+@router.post("/pairing-codes/{code_id}/revoke", status_code=204)
+async def revoke_code(code_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.write() as session:
+        row = await pairing.revoke_code(session, who.org_id, code_id)
+        trail.record(
+            session,
+            who.org_id,
+            "pairing_code_revoked",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="device",
+            object_id=row.device_id,
+        )
+    return Response(status_code=204)
+
+
+@router.post("/pairing-codes/{code_id}/rotate", status_code=201)
+async def rotate_code(code_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row, code = await pairing.rotate_code(session, state.keys, who.org_id, who.user.id, code_id)
+        device = await get_owned(session, Device, who.org_id, row.device_id)
+        trail.record(
+            session,
+            who.org_id,
+            "pairing_code_rotated",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="device",
+            object_id=device.id,
+        )
+        return {**views.pairing_code(row, device.name), "code": code}
+
+
+@router.get("/pairing-requests")
+async def list_requests(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        waiting = await pairing.awaiting_approval(session, who.org_id)
+        return {"requests": [views.pairing_request(d) for d in waiting]}
+
+
+@router.post("/pairing-requests/{request_id}/approve", status_code=201)
+async def approve_request(request_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row, code = await pairing.approve(session, state.keys, who.org_id, who.user.id, request_id)
+        device = await get_owned(session, Device, who.org_id, row.device_id)
+        trail.record(
+            session,
+            who.org_id,
+            "pairing_approved",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="device",
+            object_id=device.id,
+        )
+        return {
+            **views.pairing_code(row, device.name),
+            "code": code,
+            "send_to": device.owner_contact,
+        }
+
+
+# --- devices -----------------------------------------------------------------
+
+
+async def _device_views(request: Request, session, org_id: UUID, rows: list[Device]):
+    state = app_state(request)
+    running = await session.execute(
+        select(Attempt.device_id, Attempt.id, Attempt.job_id, JobTarget.url)
+        .join(JobTarget, (JobTarget.org_id == Attempt.org_id) & (JobTarget.id == Attempt.target_id))
+        .where(Attempt.org_id == org_id, Attempt.status == "running")
+    )
+    current = {r.device_id: {"attempt_id": r.id, "job_id": r.job_id, "url": r.url} for r in running}
+    switches = await session.execute(
+        select(DeviceCommand.device_id, DeviceCommand.type)
+        .where(
+            DeviceCommand.org_id == org_id,
+            DeviceCommand.type.in_(("pause", "resume")),
+            DeviceCommand.status != "expired",
+        )
+        .order_by(DeviceCommand.created_at, DeviceCommand.id)
+    )
+    paused = {row.device_id: row.type == "pause" for row in switches}
+    after = timedelta(seconds=state.config.offline_after_s)
+    return [
+        views.device(
+            d,
+            online_after=after,
+            connected=state.hub.is_connected(d.id),
+            paused=paused.get(d.id, False),
+            current=current.get(d.id),
+        )
+        for d in rows
+    ]
+
+
+@router.get("/devices")
+async def list_devices(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = list(
+            await session.scalars(owned(Device, who.org_id).order_by(Device.created_at, Device.id))
+        )
+        return {"devices": await _device_views(request, session, who.org_id, rows)}
+
+
+@router.get("/devices/{device_id}")
+async def get_device(device_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        row = await get_owned(session, Device, who.org_id, device_id)
+        return (await _device_views(request, session, who.org_id, [row]))[0]
+
+
+@router.post("/devices/{device_id}/revoke", status_code=204)
+async def revoke_device(device_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        await pairing.revoke_device(session, who.org_id, who.user.id, device_id)
+    state.hub.close_device(device_id)
+    state.hub.publish(who.org_id, "device", device_id)
+    return Response(status_code=204)
+
+
+async def _switch(device_id: UUID, command_type: str, request: Request, who: Admin):
+    state = app_state(request)
+    async with state.db.write() as session:
+        device = await get_owned(session, Device, who.org_id, device_id)
+        if device.status != "paired":
+            raise ApiError(
+                "conflict",
+                "The device is not paired.",
+                status=409,
+                details={"state": device.status},
+            )
+        row = commands.create(session, who.org_id, device_id, command_type, {}, who.user.id)
+        trail.record(
+            session,
+            who.org_id,
+            f"device_{command_type}",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="device",
+            object_id=device_id,
+        )
+    commands.push(state.hub, [row])
+    state.hub.publish(who.org_id, "device", device_id)
+    return Response(status_code=204)
+
+
+@router.post("/devices/{device_id}/pause", status_code=204)
+async def pause_device(device_id: UUID, request: Request, who: Admin = Who):
+    return await _switch(device_id, "pause", request, who)
+
+
+@router.post("/devices/{device_id}/resume", status_code=204)
+async def resume_device(device_id: UUID, request: Request, who: Admin = Who):
+    return await _switch(device_id, "resume", request, who)
+
+
+# --- sources and rate limits ---------------------------------------------------
+
+
+def _params(source: Source) -> dict:
+    return (source.instruction or {}).get("params", {})
+
+
+def _link_bundle(source: Source, bundle: Bundle, params: dict) -> None:
+    """The source's default instruction: new jobs copy it, running jobs keep theirs."""
+    ref = BundleRef(
+        bundle_id=bundle.id,
+        sha256=bundle.sha256,
+        version=bundle.version,
+        entrypoint=bundle.manifest["entrypoint"],
+        params=params,
+    )
+    source.instruction = ref.model_dump(mode="json")
+    source.instruction_version = bundle.version
+
+
+async def _source_view(session, org_id: UUID, row: Source) -> dict:
+    return views.source(row, await source_state.source_rules(session, org_id, row.id))
+
+
+@router.get("/sources")
+async def list_sources(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = await session.scalars(
+            owned(Source, who.org_id)
+            .where(Source.archived_at.is_(None))
+            .order_by(Source.name, Source.id)
+        )
+        return {"sources": [await _source_view(session, who.org_id, r) for r in list(rows)]}
+
+
+@router.post("/sources", status_code=201)
+async def create_source(body: NewSource, request: Request, who: Admin = Who):
+    async with app_state(request).db.write() as session:
+        row = Source(
+            org_id=who.org_id,
+            name=body.name.strip(),
+            base_url=body.base_url,
+            block_policy=body.block_policy.value,
+        )
+        session.add(row)
+        await session.flush()
+        return await _source_view(session, who.org_id, row)
+
+
+@router.get("/sources/{source_id}")
+async def get_source(source_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        row = await get_owned(session, Source, who.org_id, source_id)
+        return await _source_view(session, who.org_id, row)
+
+
+@router.patch("/sources/{source_id}")
+async def change_source(source_id: UUID, body: SourceChange, request: Request, who: Admin = Who):
+    async with app_state(request).db.write() as session:
+        row = await get_owned(session, Source, who.org_id, source_id)
+        changes = body.model_dump(exclude_none=True, mode="json")
+        changes.pop("bundle_id", None)
+        params = changes.pop("params", None)
+        for name, value in changes.items():
+            setattr(row, name, value)
+        if body.bundle_id is not None:
+            bundle = await get_owned(session, Bundle, who.org_id, body.bundle_id)
+            _link_bundle(row, bundle, params if params is not None else _params(row))
+        elif params is not None:
+            if row.instruction is None:
+                raise ApiError(ErrorCode.conflict, "Choose a bundle before setting its parameters.")
+            ref = BundleRef.model_validate(row.instruction)
+            row.instruction = ref.model_copy(update={"params": params}).model_dump(mode="json")
+        return await _source_view(session, who.org_id, row)
+
+
+@router.get("/bundles")
+async def list_bundles(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = await session.scalars(
+            owned(Bundle, who.org_id).order_by(Bundle.created_at.desc(), Bundle.id)
+        )
+        return {"bundles": [bundles.view(r) for r in list(rows)]}
+
+
+@router.post("/bundles", status_code=201)
+async def upload_bundle(request: Request, who: Admin = Who):
+    """The archive is the body. Its name and signature travel in headers."""
+    state = app_state(request)
+    try:
+        envelope = base64.b64decode(request.headers.get(BUNDLE_SIGNATURE_HEADER, ""), validate=True)
+        envelope_text = envelope.decode("utf-8")
+    except ValueError:
+        raise ApiError(
+            ErrorCode.invalid_request, f"The {BUNDLE_SIGNATURE_HEADER} header is not readable."
+        ) from None
+    name = unquote(request.headers.get("X-Vahak-Bundle-Name", ""))
+    async with state.db.write() as session:
+        row = await bundles.add(
+            session,
+            state.config,
+            who.org_id,
+            who.user.id,
+            name,
+            await request.body(),
+            envelope_text,
+        )
+        trail.record(
+            session,
+            who.org_id,
+            "bundle_added",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="bundle",
+            object_id=row.id,
+            sha256=row.sha256,
+        )
+        return bundles.view(row)
+
+
+@router.post("/sources/{source_id}/archive", status_code=204)
+async def archive_source(source_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.write() as session:
+        row = await get_owned(session, Source, who.org_id, source_id)
+        live = await session.scalar(
+            owned(Job, who.org_id)
+            .where(Job.source_id == source_id, Job.status.in_(("queued", "running", "paused")))
+            .limit(1)
+        )
+        if live:
+            raise ApiError("conflict", "The source has jobs that have not ended.", status=409)
+        row.archived_at = row.archived_at or utcnow()
+    return Response(status_code=204)
+
+
+def _rule_name(scope: Scope, name: str) -> str:
+    def bad(problem: str):
+        return ApiError(
+            "invalid_request",
+            "The request is not valid.",
+            status=400,
+            details={"fields": [{"field": "name", "problem": problem}]},
+        )
+
+    try:
+        name = to_ascii(name)
+    except UnicodeError:
+        raise bad("not a valid host name") from None
+    if not name or any(c in name for c in "/:@?# ") or name.startswith("."):
+        raise bad("give a host name only, without a scheme, port or path")
+    if scope == Scope.registrable_domain and registrable_domain(name) != name:
+        raise bad(f"the registrable domain here is {registrable_domain(name)}")
+    return name
+
+
+@router.put("/sources/{source_id}/rate-limits")
+async def put_rate_limit(source_id: UUID, body: RateRuleInput, request: Request, who: Admin = Who):
+    """Create the rule for this scope and name, or change it."""
+    state = app_state(request)
+    name = _rule_name(body.scope, body.name)
+    async with state.db.write() as session:
+        row = await get_owned(session, Source, who.org_id, source_id)
+        rule = await session.scalar(
+            owned(SourceRateLimit, who.org_id).where(
+                SourceRateLimit.source_id == source_id,
+                SourceRateLimit.scope == body.scope.value,
+                SourceRateLimit.name == name,
+            )
+        )
+        if rule is None:
+            rule = SourceRateLimit(
+                org_id=who.org_id, source_id=source_id, scope=body.scope.value, name=name
+            )
+            session.add(rule)
+        rule.min_interval_ms = body.min_interval_ms
+        rule.max_concurrency = body.max_concurrency
+        await session.flush()
+        view = await _source_view(session, who.org_id, row)
+    async with state.db.read() as session:
+        await source_state.publish(session, state.hub, who.org_id, source_id)
+    return view
+
+
+@router.delete("/sources/{source_id}/rate-limits/{rule_id}", status_code=204)
+async def delete_rate_limit(source_id: UUID, rule_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        rule = await get_owned(session, SourceRateLimit, who.org_id, rule_id)
+        if rule.source_id != source_id:
+            raise not_found()
+        await session.delete(rule)
+    async with state.db.read() as session:
+        await source_state.publish(session, state.hub, who.org_id, source_id)
+    return Response(status_code=204)
+
+
+async def _org_egresses(session, org_id: UUID) -> list[str]:
+    rows = await session.scalars(
+        select(Attempt.egress_ip).where(Attempt.org_id == org_id).distinct()
+    )
+    return list(rows)
+
+
+async def _org_hosts(session, org_id: UUID, egress: str) -> set[str]:
+    """Every host this org's own requests reached from an address, redirects included."""
+    rows = await session.execute(
+        select(JobTarget.url, Page.final_url)
+        .select_from(Attempt)
+        .join(
+            JobTarget,
+            (JobTarget.org_id == Attempt.org_id) & (JobTarget.id == Attempt.target_id),
+        )
+        .outerjoin(Page, (Page.org_id == Attempt.org_id) & (Page.attempt_id == Attempt.id))
+        .where(Attempt.org_id == org_id, Attempt.egress_ip == egress)
+        .distinct()
+    )
+    return {host_of(url) for pair in rows for url in pair if url}
+
+
+async def _shared_with_another_org(session, org_id: UUID, host: str, egress: str) -> bool:
+    # Looks across orgs on purpose, and answers only yes or no.
+    others = await session.scalars(
+        select(Attempt.org_id)
+        .where(Attempt.egress_ip == egress, Attempt.org_id != org_id)
+        .distinct()
+    )
+    for other in list(others):
+        if host in await _org_hosts(session, other, egress):
+            return True
+    return False
+
+
+@router.get("/rate-state")
+async def rate_state(request: Request, who: Admin = Who):
+    """Hosts that are backing off or blocked on an IP this org has used.
+
+    With several orgs on one server, only the hosts this org itself has requested.
+    """
+    now = utcnow()
+    state_of_app = app_state(request)
+    async with state_of_app.db.read() as session:
+        rows = await session.scalars(
+            select(RateLimitState).where(
+                RateLimitState.egress_ip.in_(await _org_egresses(session, who.org_id)),
+                RateLimitState.backoff_until > now,
+            )
+        )
+        entries = []
+        mine: dict[str, set[str]] = {}
+        for row in list(rows):
+            if state_of_app.config.mode == "managed":
+                if row.egress_ip not in mine:
+                    mine[row.egress_ip] = await _org_hosts(session, who.org_id, row.egress_ip)
+                if row.name not in mine[row.egress_ip]:
+                    continue
+            state, until = rate_limits.condition(row, now)
+            entries.append(
+                {
+                    "host": row.name,
+                    "egress_ip": row.egress_ip,
+                    "state": state,
+                    "backoff_until": until,
+                }
+            )
+        return {"entries": entries}
+
+
+@router.post("/rate-state/unblock", status_code=204)
+async def unblock(body: Unblock, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        if body.egress_ip not in await _org_egresses(session, who.org_id):
+            raise not_found()
+        row = await rate_limits.entry(session, "host", body.host, body.egress_ip)
+        if row is None:
+            raise not_found()
+        if state.config.mode == "managed":
+            if body.host not in await _org_hosts(session, who.org_id, body.egress_ip):
+                raise not_found()
+            if await _shared_with_another_org(session, who.org_id, body.host, body.egress_ip):
+                raise ApiError(
+                    ErrorCode.conflict,
+                    "Another organisation behind this address uses this host, "
+                    "so the block cannot be lifted here.",
+                )
+        row.backoff_until = None
+        state.memory.refusals.pop((body.host, body.egress_ip), None)
+        trail.record(
+            session,
+            who.org_id,
+            "host_unblocked",
+            actor_type="user",
+            actor_id=who.user.id,
+            host=body.host,
+            egress_ip=body.egress_ip,
+        )
+        urls = await session.execute(
+            select(JobTarget.url, Job.source_id)
+            .join(Job, (Job.org_id == JobTarget.org_id) & (Job.id == JobTarget.job_id))
+            .where(JobTarget.org_id == who.org_id, JobTarget.status.in_(("pending", "running")))
+        )
+        source_ids = {source_id for url, source_id in urls if host_of(url) == body.host}
+    async with state.db.read() as session:
+        for source_id in source_ids:
+            await source_state.publish(session, state.hub, who.org_id, source_id)
+    await job_available(state, who.org_id)
+    return Response(status_code=204)
+
+
+# --- jobs --------------------------------------------------------------------
+
+
+async def _job_view(session, org_id: UUID, row: Job) -> dict:
+    source = await get_owned(session, Source, org_id, row.source_id)
+    return views.job(row, source.name, await jobs.counts(session, org_id, row.id))
+
+
+@router.get("/jobs")
+async def list_jobs(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = list(
+            await session.scalars(
+                owned(Job, who.org_id).order_by(Job.created_at.desc(), Job.id.desc()).limit(200)
+            )
+        )
+        return {"jobs": [await _job_view(session, who.org_id, r) for r in rows]}
+
+
+async def _announce(request: Request, org_id: UUID, job_id: UUID, *, nudge: bool = False):
+    state = app_state(request)
+    state.hub.publish(org_id, "job", job_id)
+    if nudge:
+        await job_available(state, org_id)
+
+
+@router.post("/jobs", status_code=201)
+async def create_job(body: NewJob, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await jobs.create(
+            session,
+            who.org_id,
+            who.user.id,
+            body.source_id,
+            body.urls,
+            start=body.start,
+            parent_job_id=body.parent_job_id,
+            start_mode=body.start_mode,
+        )
+        trail.record(
+            session,
+            who.org_id,
+            "job_created",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="job",
+            object_id=row.id,
+        )
+        view = await _job_view(session, who.org_id, row)
+    await _announce(request, who.org_id, row.id, nudge=body.start)
+    return view
+
+
+@router.get("/jobs/{job_id}")
+async def get_job(job_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        targets = await session.scalars(
+            owned(JobTarget, who.org_id)
+            .where(JobTarget.job_id == job_id)
+            .order_by(JobTarget.created_at, JobTarget.id)
+        )
+        targets = list(targets)
+        attempts = await session.execute(
+            select(Attempt, JobTarget.url, Device.name)
+            .join(
+                JobTarget,
+                (JobTarget.org_id == Attempt.org_id) & (JobTarget.id == Attempt.target_id),
+            )
+            .join(Device, (Device.org_id == Attempt.org_id) & (Device.id == Attempt.device_id))
+            .where(Attempt.org_id == who.org_id, Attempt.job_id == job_id)
+            .order_by(Attempt.started_at.desc(), Attempt.id.desc())
+            .limit(500)
+        )
+        return {
+            **await _job_view(session, who.org_id, row),
+            "targets": [views.target(t) for t in targets],
+            "attempts": [views.attempt(a, url, name) for a, url, name in attempts],
+        }
+
+
+@router.post("/jobs/{job_id}/targets")
+async def add_targets(job_id: UUID, body: NewTargets, request: Request, who: Admin = Who):
+    async with app_state(request).db.write() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        added = await jobs.add_targets(session, row, body.urls)
+    await _announce(request, who.org_id, job_id, nudge=added > 0)
+    return {"added": added}
+
+
+@router.delete("/jobs/{job_id}/targets/{target_id}", status_code=204)
+async def delete_target(job_id: UUID, target_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.write() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        await jobs.remove_target(session, row, target_id)
+    await _announce(request, who.org_id, job_id)
+    return Response(status_code=204)
+
+
+async def _change_job(request: Request, who: Admin, job_id: UUID, change, *, nudge: bool = False):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        sent = await change(session, row)
+        view = await _job_view(session, who.org_id, row)
+    if isinstance(sent, list):
+        commands.push(state.hub, sent)
+    await _announce(request, who.org_id, job_id, nudge=nudge)
+    return view
+
+
+@router.post("/jobs/{job_id}/start")
+async def start_job(job_id: UUID, request: Request, who: Admin = Who):
+    return await _change_job(request, who, job_id, jobs.start_job, nudge=True)
+
+
+@router.post("/jobs/{job_id}/pause")
+async def pause_job(job_id: UUID, request: Request, who: Admin = Who):
+    return await _change_job(request, who, job_id, jobs.pause)
+
+
+@router.post("/jobs/{job_id}/resume")
+async def resume_job(job_id: UUID, request: Request, who: Admin = Who):
+    return await _change_job(request, who, job_id, jobs.resume, nudge=True)
+
+
+@router.post("/jobs/{job_id}/abort")
+async def abort_job(job_id: UUID, request: Request, who: Admin = Who):
+    return await _change_job(request, who, job_id, lambda s, j: jobs.abort(s, j, who.user.id))
+
+
+@router.post("/jobs/{job_id}/retry-failed")
+async def retry_failed(job_id: UUID, body: Chosen, request: Request, who: Admin = Who):
+    return await _change_job(
+        request, who, job_id, lambda s, j: jobs.retry(s, j, body.target_ids), nudge=True
+    )
+
+
+@router.post("/jobs/{job_id}/ignore-failed")
+async def ignore_failed(job_id: UUID, body: Chosen, request: Request, who: Admin = Who):
+    return await _change_job(
+        request, who, job_id, lambda s, j: jobs.ignore_failed(s, j, body.target_ids)
+    )
+
+
+@router.post("/jobs/{job_id}/split-failed", status_code=201)
+async def split_failed(job_id: UUID, body: Chosen, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        new = await jobs.split_failed(session, row, who.user.id, body.target_ids)
+        view = await _job_view(session, who.org_id, new)
+    await _announce(request, who.org_id, job_id)
+    await _announce(request, who.org_id, new.id)
+    return view
+
+
+# --- pages, the trail and the live feed ---------------------------------------
+
+
+@router.get("/pages")
+async def list_pages(job_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        await get_owned(session, Job, who.org_id, job_id)
+        rows = await session.scalars(
+            owned(Page, who.org_id)
+            .where(Page.job_id == job_id)
+            .order_by(Page.fetched_at.desc(), Page.id.desc())
+            .limit(500)
+        )
+        return {"pages": [views.page(r) for r in rows]}
+
+
+@router.get("/trail")
+async def activity_trail(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = await session.scalars(
+            owned(Event, who.org_id).order_by(Event.at.desc(), Event.id.desc()).limit(200)
+        )
+        return {"events": [views.event(r) for r in rows]}
+
+
+@router.get("/events")
+async def live_feed(request: Request, who: Admin = Who):
+    """Says what changed. The dashboard then reads it through the routes above."""
+    state = app_state(request)
+    stream = state.hub.open_dashboard(who.org_id)
+    every = state.config.feed_recheck_s
+
+    async def feed():
+        loop = asyncio.get_running_loop()
+        checked = loop.time()
+        try:
+            yield ServerSentEvent(data="{}", event="hello")
+            while True:
+                message, quiet = None, False
+                try:
+                    message = await asyncio.wait_for(stream.queue.get(), every)
+                except asyncio.TimeoutError:
+                    quiet = True
+                if message is None and not quiet:
+                    return  # the server closed the feed
+                if loop.time() - checked >= every:
+                    # Signed out, expired or reset: say nothing more.
+                    if not await sessions.resolve(state.db, who.token, touch=False):
+                        return
+                    checked = loop.time()
+                if message is not None:
+                    yield ServerSentEvent(data=message.data, event=message.event)
+        finally:
+            state.hub.drop_dashboard(who.org_id, stream)
+
+    return EventSourceResponse(
+        feed(),
+        ping=state.config.ping_interval_s,
+        ping_message_factory=lambda: ServerSentEvent(comment="ping"),
+    )

@@ -1,0 +1,355 @@
+"""Jobs and their endpoints. A job's status follows its endpoints."""
+
+from uuid import UUID
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from vahak.api.errors import ApiError, not_found
+from vahak.ids import utcnow
+from vahak.models import Attempt, Job, JobTarget, Source
+from vahak.services import commands, trail
+from vahak.services.access import get_owned, owned
+from vahak.services.urls import check_url
+from vahak_protocol.common import JobStatus, StartMode
+from vahak_protocol.errors import ErrorCode
+
+TERMINAL = (JobStatus.completed.value, JobStatus.partially_completed.value, JobStatus.aborted.value)
+
+
+def _conflict(message: str, job: Job) -> ApiError:
+    return ApiError(ErrorCode.conflict, message, details={"state": job.status})
+
+
+def clean_urls(urls: list[str]) -> list[str]:
+    cleaned, bad = [], []
+    for index, url in enumerate(urls):
+        try:
+            cleaned.append(check_url(url))
+        except (ValueError, UnicodeError) as problem:
+            bad.append({"field": f"urls.{index}", "problem": str(problem)})
+    if bad:
+        raise ApiError(
+            ErrorCode.invalid_request, "Some endpoints are not valid.", details={"fields": bad[:50]}
+        )
+    return list(dict.fromkeys(cleaned))
+
+
+async def counts(session: AsyncSession, org_id: UUID, job_id: UUID) -> dict[str, int]:
+    rows = await session.execute(
+        select(JobTarget.status, func.count())
+        .where(JobTarget.org_id == org_id, JobTarget.job_id == job_id)
+        .group_by(JobTarget.status)
+    )
+    return dict(rows.all())
+
+
+async def evaluate(session: AsyncSession, job: Job) -> None:
+    """Recompute status and totals after any change to the endpoints."""
+    await session.flush()
+    tally = await counts(session, job.org_id, job.id)
+    job.total_pages = tally.get("succeeded", 0)
+    job.total_failed_urls = tally.get("failed", 0)
+    if job.status in (JobStatus.prepared.value, JobStatus.aborted.value):
+        return
+    if tally.get("pending", 0) or tally.get("running", 0):
+        if job.status != JobStatus.paused.value:
+            job.status = (JobStatus.running if job.started_at else JobStatus.queued).value
+        return
+    done = (JobStatus.partially_completed if tally.get("failed") else JobStatus.completed).value
+    if job.status != done:
+        await _finish(session, job, done)
+
+
+async def _finish(session: AsyncSession, job: Job, status: str) -> None:
+    job.status = status
+    first_time = job.finished_at is None
+    # finished_at keeps the first ending, which is also how a reopened job is known
+    # to have been counted: the source's run totals change once per job.
+    job.finished_at = job.finished_at or utcnow()
+    source = await get_owned(session, Source, job.org_id, job.source_id)
+    if first_time:
+        source.total_runs += 1
+    source.last_run_at, source.last_run_status = utcnow(), status
+    if status != JobStatus.aborted.value:
+        follow_up = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
+        if (
+            follow_up is not None
+            and follow_up.requested_by_user_id is not None
+            and follow_up.status == JobStatus.prepared.value
+            and follow_up.start_mode == StartMode.after_endpoints.value
+            and follow_up.instruction is not None
+            and await counts(session, follow_up.org_id, follow_up.id)
+        ):
+            await start_job(session, follow_up)
+
+
+async def create(
+    session: AsyncSession,
+    org_id: UUID,
+    user_id: UUID,
+    source_id: UUID,
+    urls: list[str],
+    *,
+    start: bool,
+    parent_job_id: UUID | None = None,
+    start_mode: StartMode = StartMode.after_endpoints,
+) -> Job:
+    source = await get_owned(session, Source, org_id, source_id)
+    if source.archived_at:
+        raise ApiError(ErrorCode.conflict, "The source is archived.")
+    if parent_job_id is not None:
+        parent = await get_owned(session, Job, org_id, parent_job_id)
+        if parent.source_id != source_id:
+            raise ApiError(
+                ErrorCode.conflict, "A follow-up job must belong to the same source as its parent."
+            )
+        existing = await session.scalar(owned(Job, org_id).where(Job.parent_job_id == parent.id))
+        if existing is not None:
+            raise _conflict("This job already has a follow-up job.", parent)
+    elif not urls:
+        raise ApiError(ErrorCode.invalid_request, "Give at least one endpoint URL.")
+    urls = clean_urls(urls) if urls else []
+    # The instruction is a bundle reference, copied from the source's default.
+    job = Job(
+        org_id=org_id,
+        source_id=source_id,
+        parent_job_id=parent_job_id,
+        requested_by_user_id=user_id,
+        instruction=source.instruction,
+        instruction_version=source.instruction_version,
+        bundle_id=UUID(source.instruction["bundle_id"]) if source.instruction else None,
+        start_mode=start_mode.value,
+    )
+    session.add(job)
+    await session.flush()
+    if urls:
+        await add_targets(session, job, urls)
+    if start:
+        await start_job(session, job)
+    return job
+
+
+async def add_extracted_targets(
+    session: AsyncSession, parent: Job, attempt_id: UUID, urls: list[str]
+) -> tuple[Job, bool] | None:
+    """Attach script-extracted URLs to this job's follow-up job (creating one in prepared)."""
+    cleaned: list[str] = []
+    for raw in urls:
+        try:
+            cleaned.append(check_url(raw))
+        except (ValueError, UnicodeError):
+            continue
+    deduped = list(dict.fromkeys(cleaned))
+    if not deduped:
+        return None
+    parent_urls = set(
+        await session.scalars(
+            select(JobTarget.url).where(
+                JobTarget.org_id == parent.org_id, JobTarget.job_id == parent.id
+            )
+        )
+    )
+    candidates = [u for u in deduped if u not in parent_urls]
+    if not candidates:
+        return None
+    follow_up = await session.scalar(
+        owned(Job, parent.org_id).where(Job.parent_job_id == parent.id)
+    )
+    if follow_up is None:
+        follow_up = Job(
+            org_id=parent.org_id,
+            source_id=parent.source_id,
+            parent_job_id=parent.id,
+            instruction=parent.instruction,
+            instruction_version=parent.instruction_version,
+            bundle_id=parent.bundle_id,
+            start_mode=StartMode.after_endpoints.value,
+            status=JobStatus.prepared.value,
+        )
+        session.add(follow_up)
+        await session.flush()
+    elif follow_up.status == JobStatus.aborted.value:
+        return None
+    existing = set(
+        await session.scalars(
+            select(JobTarget.url).where(
+                JobTarget.org_id == follow_up.org_id, JobTarget.job_id == follow_up.id
+            )
+        )
+    )
+    fresh = [u for u in candidates if u not in existing]
+    if not fresh:
+        return None
+    for url in fresh:
+        session.add(
+            JobTarget(
+                org_id=follow_up.org_id,
+                job_id=follow_up.id,
+                url=url,
+                origin="parsed",
+                parsed_from_attempt_id=attempt_id,
+            )
+        )
+    await evaluate(session, follow_up)
+    if (
+        follow_up.status == JobStatus.prepared.value
+        and follow_up.requested_by_user_id is not None
+        and follow_up.start_mode == StartMode.as_they_arrive.value
+        and follow_up.instruction is not None
+    ):
+        await start_job(session, follow_up)
+    nudge = follow_up.status in (JobStatus.queued.value, JobStatus.running.value)
+    return follow_up, nudge
+
+
+async def add_targets(session: AsyncSession, job: Job, urls: list[str]) -> int:
+    if job.status == JobStatus.aborted.value:
+        raise _conflict("An aborted job takes no new endpoints.", job)
+    existing = set(
+        await session.scalars(
+            select(JobTarget.url).where(JobTarget.org_id == job.org_id, JobTarget.job_id == job.id)
+        )
+    )
+    fresh = [u for u in clean_urls(urls) if u not in existing]
+    for url in fresh:
+        session.add(JobTarget(org_id=job.org_id, job_id=job.id, url=url))
+    if fresh:
+        await evaluate(session, job)
+    return len(fresh)
+
+
+async def remove_target(session: AsyncSession, job: Job, target_id: UUID) -> None:
+    target = await get_owned(session, JobTarget, job.org_id, target_id)
+    if target.job_id != job.id:
+        raise not_found()
+    if target.status != "pending" or target.attempts_made:
+        raise ApiError(
+            ErrorCode.conflict,
+            "Only an untried pending endpoint can be removed.",
+            details={"state": target.status},
+        )
+    await session.delete(target)
+    await evaluate(session, job)
+
+
+async def start_job(session: AsyncSession, job: Job) -> None:
+    if job.status != JobStatus.prepared.value:
+        raise _conflict("Only a prepared job can be started.", job)
+    if job.instruction is None:
+        raise _conflict("A job cannot start until its source has a bundle.", job)
+    if not (await counts(session, job.org_id, job.id)):
+        raise _conflict("A job cannot start without endpoints.", job)
+    job.status, job.queued_at = JobStatus.queued.value, utcnow()
+    await evaluate(session, job)
+
+
+async def pause(session: AsyncSession, job: Job) -> None:
+    """Stops new grants. Requests in flight finish."""
+    if job.status not in (JobStatus.queued.value, JobStatus.running.value):
+        raise _conflict("Only a queued or running job can be paused.", job)
+    job.status = JobStatus.paused.value
+
+
+async def resume(session: AsyncSession, job: Job) -> None:
+    if job.status != JobStatus.paused.value:
+        raise _conflict("Only a paused job can be resumed.", job)
+    job.status = (JobStatus.running if job.started_at else JobStatus.queued).value
+    await evaluate(session, job)
+
+
+async def abort(session: AsyncSession, job: Job, user_id: UUID) -> list:
+    """Drop pending endpoints and tell running attempts to stop."""
+    if job.status in TERMINAL:
+        raise _conflict("This job has already ended.", job)
+    pending = await session.scalars(
+        owned(JobTarget, job.org_id).where(
+            JobTarget.job_id == job.id, JobTarget.status == "pending"
+        )
+    )
+    for target in pending:
+        target.status = "ignored"
+    await _finish(session, job, JobStatus.aborted.value)
+    running = await session.scalars(
+        owned(Attempt, job.org_id).where(Attempt.job_id == job.id, Attempt.status == "running")
+    )
+    sent = [
+        commands.create(
+            session,
+            job.org_id,
+            a.device_id,
+            "abort",
+            {"attempt_id": str(a.id), "reason": "admin"},
+            user_id,
+        )
+        for a in running
+    ]
+    trail.record(
+        session,
+        job.org_id,
+        "job_aborted",
+        actor_type="user",
+        actor_id=user_id,
+        object_type="job",
+        object_id=job.id,
+    )
+    await evaluate(session, job)
+    return sent
+
+
+async def _chosen(
+    session: AsyncSession, job: Job, statuses: tuple[str, ...], target_ids: list[UUID] | None
+) -> list[JobTarget]:
+    query = owned(JobTarget, job.org_id).where(
+        JobTarget.job_id == job.id, JobTarget.status.in_(statuses)
+    )
+    if target_ids is not None:
+        query = query.where(JobTarget.id.in_(target_ids))
+    return list(await session.scalars(query.order_by(JobTarget.created_at, JobTarget.id)))
+
+
+async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
+    """The pilot's choice: each retry becomes a new, billed attempt.
+
+    With no ids, every failed endpoint. A blocked one is retried only by id.
+    """
+    if job.status in (JobStatus.aborted.value, JobStatus.prepared.value):
+        raise _conflict("This job cannot retry endpoints.", job)
+    statuses = ("failed",) if target_ids is None else ("failed", "blocked")
+    targets = await _chosen(session, job, statuses, target_ids)
+    for target in targets:
+        target.status = "pending"
+    await evaluate(session, job)
+    return len(targets)
+
+
+async def ignore_failed(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
+    targets = await _chosen(session, job, ("failed",), target_ids)
+    for target in targets:
+        target.status = "ignored"
+    await evaluate(session, job)
+    return len(targets)
+
+
+async def split_failed(
+    session: AsyncSession, job: Job, user_id: UUID, target_ids: list[UUID] | None
+) -> Job:
+    """A separate, prepared job for the failed endpoints."""
+    targets = await _chosen(session, job, ("failed",), target_ids)
+    if not targets:
+        raise _conflict("There are no failed endpoints to move.", job)
+    new = Job(
+        org_id=job.org_id,
+        source_id=job.source_id,
+        requested_by_user_id=user_id,
+        instruction=job.instruction,
+        instruction_version=job.instruction_version,
+        bundle_id=job.bundle_id,
+    )
+    session.add(new)
+    await session.flush()
+    await add_targets(session, new, [t.url for t in targets])
+    for target in targets:
+        target.status = "ignored"
+    await evaluate(session, job)
+    return new
