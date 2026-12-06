@@ -105,7 +105,17 @@ export function Jobs() {
                     <Link to={`/jobs/${job.id}`} className="font-medium underline-offset-4 hover:underline">
                       {job.source_name}
                     </Link>
-                    <div className="text-xs text-muted-foreground">{job.id.slice(0, 8)}</div>
+                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                      <span className="mono">{job.id.slice(0, 8)}</span>
+                      {job.parent_job_id && (
+                        <span>
+                          · follow-up to{" "}
+                          <Link to={`/jobs/${job.parent_job_id}`} className="underline underline-offset-2">
+                            {job.parent_job_id.slice(0, 8)}
+                          </Link>
+                        </span>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell>
                     <StatusBadge value={job.status} />

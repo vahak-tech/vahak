@@ -62,10 +62,15 @@ class Feed {
   };
   private hurry = false;
 
+  private visible = () => {
+    if (!document.hidden && this.state === "reconnecting") this.wake();
+  };
+
   start() {
     if (this.running) return;
     this.running = true;
     window.addEventListener("online", this.wake);
+    document.addEventListener("visibilitychange", this.visible);
     this.set("connecting");
     void this.loop();
   }
@@ -73,6 +78,7 @@ class Feed {
   stop() {
     this.running = false;
     window.removeEventListener("online", this.wake);
+    document.removeEventListener("visibilitychange", this.visible);
     this.abort?.abort();
   }
 

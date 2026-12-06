@@ -4,8 +4,9 @@ import { feed, type Change } from "./live";
 type Options = {
   /** Reload when the server reports a change this function accepts. */
   on?: (change: Change) => boolean;
-  /** Also reload on this timer, for screens that show times. Paused while the tab is hidden. */
+  /** Also reload on this timer when live SSE is down (or always if `pollWhenLive`). */
   every?: number;
+  pollWhenLive?: boolean;
   enabled?: boolean;
 };
 
@@ -134,11 +135,20 @@ export function useQuery<T>(key: string, load: () => Promise<T>, options: Option
       } else if (accept.current?.(event)) soon();
     });
     const interval = options.every
-      ? window.setInterval(() => !document.hidden && void refresh(entry), options.every)
+      ? window.setInterval(
+          () => !document.hidden && (options.pollWhenLive || feed.getState() !== "live") && void refresh(entry),
+          options.every,
+        )
       : undefined;
     // Coming back to a tab that sat in the background: catch up if the answer is old.
     const visible = () => {
-      if (!document.hidden && Date.now() - entry.at > Math.min(options.every ?? 30_000, 30_000)) void refresh(entry);
+      if (
+        !document.hidden &&
+        (options.pollWhenLive || feed.getState() !== "live") &&
+        Date.now() - entry.at > Math.min(options.every ?? 30_000, 30_000)
+      ) {
+        void refresh(entry);
+      }
     };
     document.addEventListener("visibilitychange", visible);
     return () => {
@@ -147,7 +157,7 @@ export function useQuery<T>(key: string, load: () => Promise<T>, options: Option
       window.clearTimeout(timer);
       window.clearInterval(interval);
     };
-  }, [entry, options.every]);
+  }, [entry, options.every, options.pollWhenLive]);
 
   const reload = useCallback(() => (entry ? refresh(entry) : Promise.resolve()), [entry]);
   return { data: snap.data, error: snap.error, loading: snap.loading && enabled, refreshing: snap.refreshing, reload };

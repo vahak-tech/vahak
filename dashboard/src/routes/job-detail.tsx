@@ -28,6 +28,7 @@ import {
   type Attempt,
   type Device,
   type HostState,
+  type Job,
   type JobDetail as JobDetailData,
   type PageRecord,
   type Target,
@@ -53,14 +54,20 @@ export function JobDetail() {
   const { data, error, loading, reload } = useQuery(
     `job:${id}`,
     async () => {
-      const [job, devices, hosts] = await Promise.all([
+      const [job, jobs, devices, hosts] = await Promise.all([
         api<JobDetailData>("GET", `/jobs/${id}`),
+        api<{ jobs: Job[] }>("GET", "/jobs"),
         api<{ devices: Device[] }>("GET", "/devices"),
         api<{ entries: HostState[] }>("GET", "/rate-state"),
       ]);
-      return { job, devices: devices.devices, hosts: hosts.entries };
+      return {
+        job,
+        followUp: jobs.jobs.find((j) => j.parent_job_id === job.id) ?? null,
+        devices: devices.devices,
+        hosts: hosts.entries,
+      };
     },
-    { on: (c) => (c.type === "job" && c.id === id) || c.type === "device" || c.type === "source", every: 30_000 },
+    { on: isType("job", "device", "source"), every: 30_000 },
   );
 
   const back = (
@@ -87,7 +94,7 @@ export function JobDetail() {
     );
   }
 
-  const { job, devices, hosts } = data;
+  const { job, followUp, devices, hosts } = data;
   const act = (path: string, done: string) => async () => {
     await run(() => api("POST", `/jobs/${job.id}/${path}`), done);
     void reload();
@@ -126,6 +133,22 @@ export function JobDetail() {
               </>
             )}
             <span className="mono ml-2 text-xs">{job.id.slice(0, 8)}</span>
+            {job.parent_job_id && (
+              <span className="ml-2 text-xs">
+                · follow-up to{" "}
+                <Link to={`/jobs/${job.parent_job_id}`} className="underline underline-offset-4">
+                  {job.parent_job_id.slice(0, 8)}
+                </Link>
+              </span>
+            )}
+            {followUp && (
+              <span className="ml-2 text-xs">
+                · follow-up job:{" "}
+                <Link to={`/jobs/${followUp.id}`} className="underline underline-offset-4">
+                  {followUp.id.slice(0, 8)} ({words(followUp.status)})
+                </Link>
+              </span>
+            )}
           </>
         }
         actions={
@@ -301,7 +324,7 @@ function Targets({
       () => api("POST", `/jobs/${job.id}/retry-failed`, { target_ids: ids }),
       ids ? `Retrying ${plural(ids.length, "page")}.` : "Retrying every failed page.",
     );
-    if (result !== undefined || true) {
+    if (result !== undefined) {
       clear();
       onChanged();
     }
@@ -402,6 +425,9 @@ function Targets({
                     <span className="block truncate" title={t.url}>
                       {t.url}
                     </span>
+                    {t.origin === "parsed" && (
+                      <span className="text-xs text-muted-foreground">extracted link</span>
+                    )}
                   </TableCell>
                   <TableCell>
                     <StatusBadge value={t.status} />

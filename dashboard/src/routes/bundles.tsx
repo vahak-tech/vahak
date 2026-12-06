@@ -17,7 +17,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, errorText, fieldProblems, uploadBundle, type Bundle } from "@/lib/api";
-import { isType, useQuery } from "@/lib/query";
+import { invalidateAll, isType, useQuery } from "@/lib/query";
 import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { bytes } from "@/lib/utils";
@@ -42,7 +42,7 @@ export function Bundles() {
   const { me } = useSession();
   const [adding, setAdding] = useState(false);
   const { data, error, loading, reload } = useQuery("bundles", () => api<{ bundles: Bundle[] }>("GET", "/bundles"), {
-    on: isType("source"),
+    on: isType("bundle", "source"),
   });
   const bundles = data?.bundles ?? [];
 
@@ -108,7 +108,7 @@ export function Bundles() {
                   <TableCell className="mono">{b.manifest.entrypoint}</TableCell>
                   <TableCell>
                     {b.manifest.allowed_hosts.length === 0
-                      ? "nothing"
+                      ? "source host only"
                       : b.manifest.allowed_hosts.length === 1
                         ? b.manifest.allowed_hosts[0]
                         : `${b.manifest.allowed_hosts[0]} and ${b.manifest.allowed_hosts.length - 1} more`}
@@ -160,6 +160,7 @@ function UploadDialog({
     setProblems([]);
     try {
       const added = await uploadBundle(name.trim() || archive.name.replace(/\.zip$/, ""), archive, await signature.text());
+      invalidateAll();
       toast.done(`Added ${added.name} v${added.version}.`);
       onAdded();
       onOpenChange(false);
@@ -181,8 +182,8 @@ function UploadDialog({
           <DialogHeader>
             <DialogTitle>Add a bundle</DialogTitle>
             <DialogDescription>
-              The server checks the signature and the archive before it keeps anything. Adding the same
-              name again makes the next version.
+              The server checks the signature and the archive before it keeps anything. Version numbers
+              come from the signed claims inside the <code>.sig.json</code> file.
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-col gap-1.5">

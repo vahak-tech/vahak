@@ -11,7 +11,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type TrailEvent } from "@/lib/api";
 import { EVENT_MEANING, WORTH_A_LOOK, eventGroup, type EventGroup } from "@/lib/meanings";
-import { useQuery } from "@/lib/query";
+import { isType, useQuery } from "@/lib/query";
 import { words } from "@/lib/utils";
 
 type View = "all" | EventGroup;
@@ -43,7 +43,7 @@ export function Events() {
   const [view, setView] = useState<View>("all");
   const [search, setSearch] = useState("");
   const { data, error, loading, reload } = useQuery("events", () => api<{ events: TrailEvent[] }>("GET", "/trail"), {
-    on: () => true,
+    on: isType("device", "pairing_request", "job", "source", "bundle", "host"),
     every: 30_000,
   });
   const events = data?.events ?? [];

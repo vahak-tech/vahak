@@ -147,7 +147,9 @@ async def create_code(body: NewPairingCode, request: Request, who: Admin = Who):
             object_id=device.id,
         )
         # The only time the code is ever shown.
-        return {**views.pairing_code(row, device.name), "code": code}
+        view = {**views.pairing_code(row, device.name), "code": code}
+    state.hub.publish(who.org_id, "device", device.id)
+    return view
 
 
 @router.post("/pairing-codes/{code_id}/revoke", status_code=204)
@@ -163,6 +165,7 @@ async def revoke_code(code_id: UUID, request: Request, who: Admin = Who):
             object_type="device",
             object_id=row.device_id,
         )
+    app_state(request).hub.publish(who.org_id, "device", row.device_id)
     return Response(status_code=204)
 
 
@@ -181,7 +184,9 @@ async def rotate_code(code_id: UUID, request: Request, who: Admin = Who):
             object_type="device",
             object_id=device.id,
         )
-        return {**views.pairing_code(row, device.name), "code": code}
+        view = {**views.pairing_code(row, device.name), "code": code}
+    state.hub.publish(who.org_id, "device", device.id)
+    return view
 
 
 @router.get("/pairing-requests")
@@ -206,11 +211,13 @@ async def approve_request(request_id: UUID, request: Request, who: Admin = Who):
             object_type="device",
             object_id=device.id,
         )
-        return {
+        view = {
             **views.pairing_code(row, device.name),
             "code": code,
             "send_to": device.owner_contact,
         }
+    state.hub.publish(who.org_id, "pairing_request", device.id)
+    return view
 
 
 # --- devices -----------------------------------------------------------------
@@ -355,7 +362,9 @@ async def create_source(body: NewSource, request: Request, who: Admin = Who):
         )
         session.add(row)
         await session.flush()
-        return await _source_view(session, who.org_id, row)
+        view = await _source_view(session, who.org_id, row)
+    app_state(request).hub.publish(who.org_id, "source", row.id)
+    return view
 
 
 @router.get("/sources/{source_id}")
@@ -382,7 +391,9 @@ async def change_source(source_id: UUID, body: SourceChange, request: Request, w
                 raise ApiError(ErrorCode.conflict, "Choose a bundle before setting its parameters.")
             ref = BundleRef.model_validate(row.instruction)
             row.instruction = ref.model_copy(update={"params": params}).model_dump(mode="json")
-        return await _source_view(session, who.org_id, row)
+        view = await _source_view(session, who.org_id, row)
+    app_state(request).hub.publish(who.org_id, "source", row.id)
+    return view
 
 
 @router.get("/bundles")
@@ -426,7 +437,9 @@ async def upload_bundle(request: Request, who: Admin = Who):
             object_id=row.id,
             sha256=row.sha256,
         )
-        return bundles.view(row)
+        view = bundles.view(row)
+    state.hub.publish(who.org_id, "bundle", row.id)
+    return view
 
 
 @router.post("/sources/{source_id}/archive", status_code=204)
@@ -441,6 +454,7 @@ async def archive_source(source_id: UUID, request: Request, who: Admin = Who):
         if live:
             raise ApiError("conflict", "The source has jobs that have not ended.", status=409)
         row.archived_at = row.archived_at or utcnow()
+    app_state(request).hub.publish(who.org_id, "source", row.id)
     return Response(status_code=204)
 
 
@@ -614,6 +628,7 @@ async def unblock(body: Unblock, request: Request, who: Admin = Who):
     async with state.db.read() as session:
         for source_id in source_ids:
             await source_state.publish(session, state.hub, who.org_id, source_id)
+    state.hub.publish(who.org_id, "host", who.org_id)
     await job_available(state, who.org_id)
     return Response(status_code=204)
 

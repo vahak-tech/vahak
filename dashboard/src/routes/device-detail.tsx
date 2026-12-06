@@ -9,7 +9,7 @@ import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { api, ApiError, type Device } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
 import { useSession } from "@/lib/session";
-import { absolute, words } from "@/lib/utils";
+import { absolute, bytes, shortHash, words } from "@/lib/utils";
 
 const PURGE: Record<string, string> = {
   off: "never removes pages by itself",
@@ -163,14 +163,47 @@ export function DeviceDetail() {
 
       {Object.keys(device.capabilities).length > 0 && (
         <Section title="Reported capabilities">
-          <KeyValues
-            items={Object.entries(device.capabilities).map(([k, v]) => [
-              words(k),
-              typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v),
-            ])}
-          />
+          <CapabilityRows capabilities={device.capabilities} />
         </Section>
       )}
     </>
   );
+}
+
+function CapabilityRows({ capabilities }: { capabilities: Record<string, unknown> }) {
+  const sandbox = capabilities.sandbox as
+    | {
+        podman_version?: string | null;
+        image_digest?: string | null;
+        limits_enforced?: Record<string, boolean>;
+      }
+    | undefined;
+  const network = capabilities.network as { local_ip?: string | null; public_ip?: string | null } | undefined;
+  const disk = typeof capabilities.disk_free_bytes === "number" ? capabilities.disk_free_bytes : null;
+  const items: [string, React.ReactNode][] = [];
+  if (sandbox?.podman_version) items.push(["Podman", sandbox.podman_version]);
+  if (sandbox?.image_digest) {
+    items.push([
+      "Runtime image",
+      <code key="img" title={sandbox.image_digest}>
+        {shortHash(sandbox.image_digest, 16)}
+      </code>,
+    ]);
+  }
+  if (sandbox?.limits_enforced) {
+    const active = Object.entries(sandbox.limits_enforced)
+      .filter(([, ok]) => ok)
+      .map(([name]) => name);
+    items.push(["Enforced limits", active.length ? active.join(", ") : "none"]);
+  }
+  if (network?.local_ip) items.push(["Local address", <code key="lip">{network.local_ip}</code>]);
+  if (disk !== null) items.push(["Disk free", bytes(disk)]);
+  for (const [k, v] of Object.entries(capabilities)) {
+    if (k === "sandbox" || k === "network" || k === "disk_free_bytes") continue;
+    items.push([
+      words(k),
+      typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? String(v) : JSON.stringify(v),
+    ]);
+  }
+  return <KeyValues items={items} />;
 }

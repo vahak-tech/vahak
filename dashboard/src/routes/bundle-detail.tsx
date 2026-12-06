@@ -22,7 +22,7 @@ export function BundleDetail() {
       ]);
       return { bundles: bundles.bundles, sources: sources.sources };
     },
-    { on: isType("source") },
+    { on: isType("bundle", "source") },
   );
 
   const back = (
@@ -107,9 +107,10 @@ export function BundleDetail() {
         )}
         {m.needs_browser && (
           <Alert variant="warn">
-            <AlertTitle>It asks for a browser</AlertTitle>
+            <AlertTitle>Requires a browser runtime</AlertTitle>
             <AlertDescription>
-              This release has no browser in the sandbox, so the script fails when it asks to render a page.
+              This script calls <code>ctx.render()</code>. Devices need a browser-enabled runtime built
+              with <code>vahan sandbox install --browser</code>.
             </AlertDescription>
           </Alert>
         )}
@@ -149,7 +150,7 @@ export function BundleDetail() {
                   ))}
                 </ul>
               ) : (
-                "none"
+                "source host only"
               ),
             ],
             ["Memory", `${m.limits.memory_mb} MB`],

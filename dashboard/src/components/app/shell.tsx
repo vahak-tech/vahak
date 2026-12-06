@@ -91,7 +91,7 @@ function useNavCounts() {
         decide: jobs.jobs.filter((j) => j.status === "partially_completed").length,
       };
     },
-    { on: isType("pairing_request", "device", "job", "source"), every: 30_000 },
+    { on: isType("pairing_request", "device", "job", "source", "host"), every: 30_000 },
   );
   return data;
 }
@@ -301,7 +301,7 @@ export function AppShell() {
         Skip to content
       </a>
       <div className="flex min-h-0 flex-1">
-        <aside className="hidden w-56 shrink-0 overflow-y-auto bg-rail text-rail-foreground md:block">
+        <aside className="hidden w-56 shrink-0 overflow-y-auto border-r border-rail-border bg-rail text-rail-foreground md:block">
           <RailBody />
         </aside>
         <div className="flex min-w-0 flex-1 flex-col">

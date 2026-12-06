@@ -61,6 +61,8 @@ export type Job = {
   id: string;
   source_id: string;
   source_name: string;
+  parent_job_id: string | null;
+  start_mode: "after_endpoints" | "as_they_arrive";
   status: string;
   counts: Record<string, number>;
   total_pages: number;

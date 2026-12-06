@@ -16,7 +16,7 @@ import {
   type TrailEvent,
 } from "@/lib/api";
 import { EVENT_MEANING, WORTH_A_LOOK } from "@/lib/meanings";
-import { useQuery } from "@/lib/query";
+import { isType, useQuery } from "@/lib/query";
 import { useSession } from "@/lib/session";
 import { cn, hostOf, plural, words } from "@/lib/utils";
 import { expiry } from "./bundles";
@@ -50,7 +50,7 @@ export function Overview() {
         events: trail.events,
       };
     },
-    { on: () => true, every: 30_000 },
+    { on: isType("device", "pairing_request", "job", "source", "bundle", "host"), every: 30_000, pollWhenLive: true },
   );
 
   if (error && !data) {

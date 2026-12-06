@@ -33,17 +33,17 @@ export function Login() {
 
   return (
     <main className="m-auto w-full max-w-sm px-4 py-10">
-      <TooltipProvider>
-        <div className="fixed top-12 right-3">
+      <div className="mb-8 flex items-start justify-between gap-3">
+        <div className="flex items-center gap-3">
+          <Mark className="size-8 text-good" />
+          <div>
+            <h1 className="text-2xl leading-none font-semibold">Vahak</h1>
+            <p className="mt-1 text-sm text-muted-foreground">Sign in to run your Vahans.</p>
+          </div>
+        </div>
+        <TooltipProvider>
           <ThemeToggle />
-        </div>
-      </TooltipProvider>
-      <div className="mb-8 flex items-center gap-3">
-        <Mark className="size-8 text-good" />
-        <div>
-          <h1 className="text-2xl leading-none font-semibold">Vahak</h1>
-          <p className="mt-1 text-sm text-muted-foreground">Sign in to run your Vahans.</p>
-        </div>
+        </TooltipProvider>
       </div>
       <form onSubmit={submit} className="flex flex-col gap-4">
         <div className="flex flex-col gap-1.5">

@@ -58,7 +58,7 @@ export function CommandPalette({ screens }: { screens: Screen[] }) {
       ]);
       return { jobs: jobs.jobs, sources: sources.sources, devices: devices.devices, bundles: bundles.bundles };
     },
-    { on: isType("job", "source", "device"), enabled: open },
+    { on: isType("job", "source", "device", "bundle"), enabled: open },
   );
 
   const results = useMemo(() => {

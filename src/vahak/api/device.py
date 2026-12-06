@@ -188,6 +188,7 @@ async def attempt_result(
     if outcome.source_id:
         async with state.db.read() as session:
             await source_state.publish(session, state.hub, org_id, outcome.source_id)
+        state.hub.publish(org_id, "host", org_id)
     if outcome.lost:
         # Raised after the commit, so the page record is kept.
         page_id = outcome.response.page_id

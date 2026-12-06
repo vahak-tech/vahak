@@ -12,8 +12,9 @@ export function Hosts() {
   const now = useNow(5000);
   const [lifting, setLifting] = useState<HostState | null>(null);
   const { data, error, loading, reload } = useQuery("hosts", () => api<{ entries: HostState[] }>("GET", "/rate-state"), {
-    on: isType("source", "device", "attempt"),
+    on: isType("host", "source", "device"),
     every: 20_000,
+    pollWhenLive: true,
   });
   const entries = data?.entries ?? [];
 
