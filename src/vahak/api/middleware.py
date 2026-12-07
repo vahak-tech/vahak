@@ -22,6 +22,21 @@ SECURITY_HEADERS = [
 ]
 
 
+class _BodyTooLarge(BaseException):
+    pass
+
+
+def _content_length(headers: list[tuple[bytes, bytes]]) -> int | None:
+    for name, value in headers:
+        if name.lower() == b"content-length":
+            try:
+                parsed = int(value.decode("ascii").strip())
+                return parsed if parsed >= 0 else None
+            except (UnicodeDecodeError, ValueError):
+                return None
+    return None
+
+
 class EdgeMiddleware:
     def __init__(self, app) -> None:
         self.app = app
@@ -47,30 +62,29 @@ class EdgeMiddleware:
 
         upload = scope["method"] == "POST" and scope["path"] == "/api/bundles"
         limit = MAX_UPLOAD if upload else MAX_BODY
-        # Read the whole body first, so a chunked upload cannot slip past the cap.
-        chunks, size = [], 0
-        while True:
-            message = await receive()
-            if message["type"] == "http.disconnect":
-                return
-            size += len(message.get("body", b""))
-            if size > limit:
-                too_large = ApiError(ErrorCode.payload_too_large, "The request body is too large.")
-                return await error_response(too_large)(scope, receive, send_with_headers)
-            chunks.append(message.get("body", b""))
-            if not message.get("more_body"):
-                break
-        replayed = False
+        declared = _content_length(scope.get("headers", []))
+        if declared is not None and declared > limit:
+            too_large = ApiError(ErrorCode.payload_too_large, "The request body is too large.")
+            return await error_response(too_large)(scope, receive, send_with_headers)
 
-        async def replay():
-            nonlocal replayed
-            if not replayed:
-                replayed = True
-                return {"type": "http.request", "body": b"".join(chunks), "more_body": False}
-            return await receive()
+        size = 0
+
+        async def bounded_receive():
+            nonlocal size
+            message = await receive()
+            if message["type"] == "http.request":
+                size += len(message.get("body", b""))
+                if size > limit:
+                    raise _BodyTooLarge()
+            return message
 
         try:
-            await self.app(scope, replay, send_with_headers)
+            await self.app(scope, bounded_receive, send_with_headers)
+        except _BodyTooLarge:
+            if started:
+                return
+            too_large = ApiError(ErrorCode.payload_too_large, "The request body is too large.")
+            await error_response(too_large)(scope, receive, send_with_headers)
         except Exception:
             # The id traces a failure without logging what was sent.
             log.exception("request %s failed", request_id)

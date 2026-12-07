@@ -236,6 +236,7 @@ async def apply(
 
     page_id = await _store_page(session, attempt, body.page) if body.page and not voided else None
     await session.flush()
+    await rate_limits.refresh_in_flight(session, egress, now)
 
     if not voided:
         await rate_limits.note_completed(session, hosts, egress, now)

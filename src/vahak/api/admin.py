@@ -99,6 +99,11 @@ class NewJob(Strict):
     start_mode: StartMode = StartMode.after_endpoints
 
 
+class JobChange(Strict):
+    start_mode: StartMode | None = None
+    approve: bool | None = None
+
+
 class NewTargets(Strict):
     urls: list[str] = Field(min_length=1, max_length=10_000)
 
@@ -704,6 +709,21 @@ async def get_job(job_id: UUID, request: Request, who: Admin = Who):
             "targets": [views.target(t) for t in targets],
             "attempts": [views.attempt(a, url, name) for a, url, name in attempts],
         }
+
+
+@router.patch("/jobs/{job_id}")
+async def patch_job(job_id: UUID, body: JobChange, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        was_prepared = row.status == "prepared"
+        await jobs.configure(
+            session, row, who.user.id, start_mode=body.start_mode, approve=body.approve
+        )
+        view = await _job_view(session, who.org_id, row)
+        nudged = was_prepared and row.status in ("queued", "running")
+    await _announce(request, who.org_id, job_id, nudge=nudged)
+    return view
 
 
 @router.post("/jobs/{job_id}/targets")

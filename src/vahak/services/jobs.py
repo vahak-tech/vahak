@@ -65,6 +65,27 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         await _finish(session, job, done)
 
 
+async def _maybe_start_follow_up(session: AsyncSession, parent: Job, follow_up: Job) -> bool:
+    if (
+        follow_up.requested_by_user_id is None
+        or follow_up.status != JobStatus.prepared.value
+        or follow_up.instruction is None
+        or not await counts(session, follow_up.org_id, follow_up.id)
+    ):
+        return False
+    if follow_up.start_mode == StartMode.as_they_arrive.value:
+        await start_job(session, follow_up)
+        return True
+    if (
+        follow_up.start_mode == StartMode.after_endpoints.value
+        and parent.status in (JobStatus.completed.value, JobStatus.partially_completed.value)
+        and parent.total_pages > 0
+    ):
+        await start_job(session, follow_up)
+        return True
+    return False
+
+
 async def _finish(session: AsyncSession, job: Job, status: str) -> None:
     job.status = status
     first_time = job.finished_at is None
@@ -77,15 +98,8 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
     source.last_run_at, source.last_run_status = utcnow(), status
     if status != JobStatus.aborted.value and job.total_pages > 0:
         follow_up = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
-        if (
-            follow_up is not None
-            and follow_up.requested_by_user_id is not None
-            and follow_up.status == JobStatus.prepared.value
-            and follow_up.start_mode == StartMode.after_endpoints.value
-            and follow_up.instruction is not None
-            and await counts(session, follow_up.org_id, follow_up.id)
-        ):
-            await start_job(session, follow_up)
+        if follow_up is not None:
+            await _maybe_start_follow_up(session, job, follow_up)
 
 
 async def create(
@@ -110,7 +124,21 @@ async def create(
             )
         existing = await session.scalar(owned(Job, org_id).where(Job.parent_job_id == parent.id))
         if existing is not None:
-            raise _conflict("This job already has a follow-up job.", parent)
+            if (
+                existing.requested_by_user_id is not None
+                or existing.status != JobStatus.prepared.value
+            ):
+                raise _conflict("This job already has a follow-up job.", parent)
+            existing.requested_by_user_id = user_id
+            existing.start_mode = start_mode.value
+            cleaned = clean_urls(urls) if urls else []
+            if cleaned:
+                await add_targets(session, existing, cleaned)
+            if start:
+                await start_job(session, existing)
+            else:
+                await _maybe_start_follow_up(session, parent, existing)
+            return existing
     elif not urls:
         raise ApiError(ErrorCode.invalid_request, "Give at least one endpoint URL.")
     urls = clean_urls(urls) if urls else []
@@ -131,6 +159,26 @@ async def create(
         await add_targets(session, job, urls)
     if start:
         await start_job(session, job)
+    return job
+
+
+async def configure(
+    session: AsyncSession,
+    job: Job,
+    user_id: UUID,
+    *,
+    start_mode: StartMode | None = None,
+    approve: bool | None = None,
+) -> Job:
+    if job.status != JobStatus.prepared.value:
+        raise _conflict("Only a prepared job can be changed.", job)
+    if start_mode is not None:
+        job.start_mode = start_mode.value
+    if approve or start_mode is not None:
+        job.requested_by_user_id = job.requested_by_user_id or user_id
+    if job.parent_job_id is not None:
+        parent = await get_owned(session, Job, job.org_id, job.parent_job_id)
+        await _maybe_start_follow_up(session, parent, job)
     return job
 
 

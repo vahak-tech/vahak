@@ -138,6 +138,9 @@ def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     logging.basicConfig(
         level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
     )
+    concurrency = os.environ.get("WEB_CONCURRENCY", "1").strip()
+    if concurrency != "1":
+        _fail(RuntimeError("Vahak runs as a single process; unset WEB_CONCURRENCY or set it to 1."))
     config = Config.from_env()
     try:
         application = create_app(config)
@@ -148,6 +151,7 @@ def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
         application,
         host=host,
         port=port,
+        workers=1,
         proxy_headers=False,
         server_header=False,
         timeout_graceful_shutdown=5,

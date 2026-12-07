@@ -216,6 +216,16 @@ async def test_security_headers_and_body_cap(app):
         )
     assert big.status_code == 413
 
+    async def chunks():
+        for _ in range(12):
+            yield b"x" * 100_000
+
+    async with client_for(app) as client:
+        streamed_big = await client.post(
+            "/api/auth/login", content=chunks(), headers={"Origin": ORIGIN}
+        )
+    assert streamed_big.status_code == 413
+
 
 async def test_sign_ins_are_in_the_trail_and_nothing_secret_is_logged(app, state, caplog):
     caplog.set_level(logging.DEBUG)

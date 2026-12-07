@@ -581,3 +581,90 @@ def test_registrable_domains():
 def test_the_usage_period_is_the_calendar_month():
     now = utcnow()
     assert grants.period_of(now).day == 1 and grants.period_of(now).hour == 0
+
+
+async def test_future_wait_is_bounded_and_in_flight_drops_on_completion(
+    state, admin, make_vahan, make_job
+):
+    await make_job(urls(4), rules=[("host", "quotes.example.com", 20_000, 5)])
+    a = await make_vahan("a", "203.0.113.10")
+    b = await make_vahan("b", "203.0.113.10")
+    c = await make_vahan("c", "203.0.113.10")
+
+    g1 = (await a.next()).json()
+    assert g1["wait_ms"] <= 100
+    g2 = (await b.next()).json()
+    assert 19_000 <= g2["wait_ms"] <= 20_000
+    # Third queued worker would exceed MAX_WAIT_MS (30s), so it gets 204 instead.
+    g3 = await c.next()
+    assert g3.status_code == 204 and int(g3.headers[RETRY]) <= 30_000
+
+    # When `a` finishes, in_flight reflects only `b` (1) immediately without waiting for reaper.
+    await a.result(g1["attempt"]["id"], http_status=200)
+    async with state.db.read() as session:
+        row = await session.scalar(select(RateLimitState).where(RateLimitState.scope == "host"))
+    assert row.in_flight == 1
+
+    # Silent device `b` with future started_at (+20s) is reaped at 5m5s after last_seen_at.
+    lost = await reaper.run_once(state, utcnow() + timedelta(minutes=5, seconds=5))
+    assert [str(x.id) for x in lost] == [g2["attempt"]["id"]]
+    async with state.db.read() as session:
+        row = await session.scalar(select(RateLimitState).where(RateLimitState.scope == "host"))
+    assert row.in_flight == 0
+
+
+@pytest.mark.real_bundles
+async def test_needs_browser_jobs_skip_headless_workers(
+    config, state, admin, make_vahan
+):
+    import base64
+    from uuid import UUID
+
+    from bundle_helpers import Pilot, bundle
+    from vahak import signing
+    from vahak_protocol.sandbox import BundleLimits, BundleManifest
+
+    key = Pilot()
+    await signing.install(config, key.public)
+    org_id = UUID((await admin.get("/api/me")).json()["org"]["id"])
+    manifest = BundleManifest(
+        entrypoint="main.py",
+        python_version="3.12",
+        limits=BundleLimits(
+            memory_mb=256, cpus=1.0, pids=64, timeout_s=30, output_bytes=1_000_000
+        ),
+        needs_browser=True,
+    )
+    data = bundle({"main.py": "def handle(ctx, e): pass\n"})
+    uploaded = (
+        await admin.post(
+            "/api/bundles",
+            content=data,
+            headers={
+                "X-Vahak-Signature": base64.b64encode(
+                    key.sign(data, manifest, org=org_id).encode()
+                ).decode(),
+                "X-Vahak-Bundle-Name": "browser",
+            },
+        )
+    ).json()
+    src = (await admin.post("/api/sources", json={"name": "js", "base_url": SITE})).json()
+    await admin.patch(f"/api/sources/{src['id']}", json={"bundle_id": uploaded["id"]})
+    await admin.post("/api/jobs", json={"source_id": src["id"], "urls": urls(1)})
+
+    headless = await make_vahan("headless", "203.0.113.11")
+    assert (await headless.next()).status_code == 204
+
+    browser = await make_vahan("browser", "203.0.113.12")
+    await browser.client.post(
+        "/v1/heartbeat",
+        json={
+            "at": utcnow().isoformat(),
+            "cpu_percent": 1,
+            "ram_percent": 1,
+            "sandbox": {"status": "ok", "has_browser": True},
+        },
+    )
+    browser._beaten = True
+    granted = await browser.next()
+    assert granted.status_code == 200

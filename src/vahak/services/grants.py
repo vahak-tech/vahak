@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError
 from vahak.config import Config
-from vahak.models import Attempt, Device, Job, JobTarget, Source, UsageCounter
+from vahak.models import Attempt, Bundle, Device, Job, JobTarget, Source, UsageCounter
 from vahak.services import rate_limits
 from vahak.services.access import get_owned, owned
 from vahak.services.rate_limits import SLOT_LIFE, RateMemory
@@ -131,6 +131,30 @@ async def _drop(session: AsyncSession, attempt: Attempt, now: datetime) -> None:
     await rate_limits.refresh_in_flight(session, attempt.egress_ip, now)
 
 
+def _device_has_browser(device: Device) -> bool:
+    sandbox = (device.capabilities or {}).get("sandbox")
+    return bool(sandbox.get("has_browser")) if isinstance(sandbox, dict) else False
+
+
+async def _filter_capable(session: AsyncSession, device: Device, jobs: list[Job]) -> list[Job]:
+    if not jobs or _device_has_browser(device):
+        return jobs
+    bundle_ids = {job.bundle_id for job in jobs if job.bundle_id is not None}
+    if not bundle_ids:
+        return jobs
+    rows = await session.execute(
+        select(Bundle.id, Bundle.manifest).where(
+            Bundle.org_id == device.org_id, Bundle.id.in_(bundle_ids)
+        )
+    )
+    browser_only = {
+        bundle_id
+        for bundle_id, manifest in rows
+        if isinstance(manifest, dict) and manifest.get("needs_browser")
+    }
+    return [job for job in jobs if job.bundle_id not in browser_only]
+
+
 async def _candidate_jobs(
     session: AsyncSession,
     device: Device,
@@ -150,14 +174,18 @@ async def _candidate_jobs(
     base = base.where(Job.instruction.is_not(None))
     if request.job_id:
         await get_owned(session, Job, device.org_id, request.job_id)
-        return list(await session.scalars(base.where(Job.id == request.job_id)))
+        return await _filter_capable(
+            session, device, list(await session.scalars(base.where(Job.id == request.job_id)))
+        )
     if device.assigned_job_id:
         assigned = await session.scalar(base.where(Job.id == device.assigned_job_id))
-        if assigned:
+        if assigned and await _filter_capable(session, device, [assigned]):
             # A blocked or busy job is waited for. Moving to another source is routing,
             # which is cut unless Gate 2 is met early.
             return [assigned]
-    return list(await session.scalars(base.order_by(Job.queued_at, Job.id)))
+    return await _filter_capable(
+        session, device, list(await session.scalars(base.order_by(Job.queued_at, Job.id)))
+    )
 
 
 async def next_attempt(

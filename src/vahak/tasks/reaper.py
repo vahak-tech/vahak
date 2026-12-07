@@ -57,7 +57,7 @@ async def close_lost(session: AsyncSession, lost_after: timedelta, now: datetime
             .join(Device, (Device.org_id == Attempt.org_id) & (Device.id == Attempt.device_id))
             .where(
                 Attempt.status == "running",
-                Attempt.started_at < cutoff,
+                Attempt.started_at <= now,
                 func.coalesce(Device.last_seen_at, Attempt.started_at) < cutoff,
             )
         )

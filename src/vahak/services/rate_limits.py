@@ -21,6 +21,7 @@ DEFAULT_MAX_CONCURRENCY = 1
 SLOT_LIFE = timedelta(seconds=60)  # valid_for_ms is the wait plus this
 FULL_RETRY_MS = 250
 MAX_RETRY_MS = 30_000
+MAX_WAIT_MS = MAX_RETRY_MS
 FIRST_BACKOFF_S = 30
 MAX_BACKOFF_S = 900
 # A longer Retry-After is treated as a block rather than waited out.
@@ -184,6 +185,9 @@ async def decide(
             start = max(
                 start, state.last_request_at + timedelta(milliseconds=limit.min_interval_ms)
             )
+    wait_ms = int((start - now).total_seconds() * 1000)
+    if wait_ms > MAX_WAIT_MS:
+        return Decision(None, min(wait_ms, MAX_RETRY_MS), "interval")
     return Decision(start)
 
 
