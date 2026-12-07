@@ -72,12 +72,12 @@ def effective(rules: Iterable[SourceRateLimit], host: str, crawl_delay_ms: int =
 
 
 class RateMemory:
-    """Small facts with no column in the frozen schema. Lost on restart, then relearned."""
+    """Hot in-memory cache backed by rate_limit_state for restart resilience."""
 
     def __init__(self) -> None:
         self.refusals: dict[tuple[str, str], int] = {}
         self._crawl_delay: dict[tuple[str, str], tuple[int, datetime]] = {}
-        self.backoffs: set[tuple[str, str]] = set()  # to announce when they end
+        self.backoffs: set[tuple[str, str]] = set()
 
     def set_crawl_delay(self, host: str, egress: str, seconds: float, now: datetime) -> None:
         self._crawl_delay[(host, egress)] = (int(seconds * 1000), now + CRAWL_DELAY_LIFE)
@@ -85,6 +85,44 @@ class RateMemory:
     def crawl_delay_ms(self, host: str, egress: str, now: datetime) -> int:
         delay, until = self._crawl_delay.get((host, egress), (0, now))
         return delay if until > now else 0
+
+
+async def set_crawl_delay(
+    session: AsyncSession,
+    memory: RateMemory,
+    host: str,
+    egress: str,
+    seconds: float,
+    now: datetime,
+) -> None:
+    delay_ms = int(seconds * 1000)
+    until = now + CRAWL_DELAY_LIFE
+    memory.set_crawl_delay(host, egress, seconds, now)
+    row = await _entry_for_write(session, Scope.host.value, host, egress)
+    row.crawl_delay_ms = delay_ms
+    row.crawl_delay_until = until
+
+
+async def crawl_delay_ms(
+    session: AsyncSession, memory: RateMemory, host: str, egress: str, now: datetime
+) -> int:
+    cached = memory.crawl_delay_ms(host, egress, now)
+    if cached:
+        return cached
+    row = await entry(session, Scope.host.value, host, egress)
+    if row and row.crawl_delay_until and row.crawl_delay_until > now and row.crawl_delay_ms > 0:
+        memory._crawl_delay[(host, egress)] = (row.crawl_delay_ms, row.crawl_delay_until)
+        return row.crawl_delay_ms
+    return 0
+
+
+async def reset_refusals(
+    session: AsyncSession, memory: RateMemory, host: str, egress: str
+) -> None:
+    memory.refusals.pop((host, egress), None)
+    row = await entry(session, Scope.host.value, host, egress)
+    if row is not None:
+        row.refusal_count = 0
 
 
 async def live_hosts(session: AsyncSession, egress: str, now: datetime) -> list[str]:
@@ -200,8 +238,12 @@ async def back_off(
     if retry_after_s is not None and retry_after_s > BLOCK_AFTER_S:
         await block(session, host, egress)
         return "blocked"
-    count = memory.refusals.get((host, egress), 0) + 1
-    memory.refusals[(host, egress)] = count
+    row = await _entry_for_write(session, Scope.host.value, host, egress)
+    key = (host, egress)
+    prev = memory.refusals[key] if key in memory.refusals else row.refusal_count
+    count = prev + 1
+    row.refusal_count = count
+    memory.refusals[key] = count
     seconds = (
         retry_after_s
         if retry_after_s is not None

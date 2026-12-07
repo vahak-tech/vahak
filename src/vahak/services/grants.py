@@ -107,7 +107,7 @@ async def _resume(
         rules = rate_limits.effective(
             await source_rules(session, device.org_id, job.source_id),
             host,
-            memory.crawl_delay_ms(host, egress, now),
+            await rate_limits.crawl_delay_ms(session, memory, host, egress, now),
         )
         others = await rate_limits.live_hosts(session, egress, now)
         decision = await rate_limits.decide(session, rules, egress, now, others)
@@ -181,7 +181,9 @@ async def next_attempt(
     )
     if request.crawl_delay_s is not None and last is not None:
         previous = await get_owned(session, JobTarget, device.org_id, last.target_id)
-        memory.set_crawl_delay(host_of(previous.url), last.egress_ip, request.crawl_delay_s, now)
+        await rate_limits.set_crawl_delay(
+            session, memory, host_of(previous.url), last.egress_ip, request.crawl_delay_s, now
+        )
 
     running = await session.scalar(
         owned(Attempt, device.org_id).where(
@@ -190,9 +192,15 @@ async def next_attempt(
     )
     if running is not None:
         held = await get_owned(session, Job, device.org_id, running.job_id)
-        if held.status != "aborted":
+        if held.status == "aborted":
+            await _drop(session, running, now)
+        elif device.paused:
+            return NoGrant(IDLE_RETRY_MS)
+        else:
             return await _resume(session, memory, device, running, egress, now, sandbox_ok)
-        await _drop(session, running, now)
+
+    if device.paused:
+        return NoGrant(IDLE_RETRY_MS)
 
     jobs = await _candidate_jobs(session, device, request)
     in_flight = await rate_limits.live_hosts(session, egress, now)
@@ -210,7 +218,7 @@ async def next_attempt(
             host = host_of(target.url)
             if host not in decisions:
                 rules = rate_limits.effective(
-                    rules_rows, host, memory.crawl_delay_ms(host, egress, now)
+                    rules_rows, host, await rate_limits.crawl_delay_ms(session, memory, host, egress, now)
                 )
                 decisions[host] = await rate_limits.decide(session, rules, egress, now, in_flight)
                 if decisions[host].start_at is None:

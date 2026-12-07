@@ -46,6 +46,7 @@ class Device(Base):
     owner_contact: Mapped[str | None]
     owner_note: Mapped[str | None]
     purge_mode: Mapped[str] = mapped_column(default=PurgeMode.off.value)
+    paused: Mapped[bool] = mapped_column(default=False)
     assigned_job_id: Mapped[UUID | None]
     sandbox_status: Mapped[str | None]
     pinned_key_fingerprint: Mapped[str | None]

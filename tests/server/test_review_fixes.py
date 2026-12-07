@@ -83,6 +83,23 @@ async def test_a_refusal_after_a_redirect_backs_off_both_hosts(admin, make_vahan
     assert {e["host"] for e in entries} == {"quotes.example.com", "other.example.net"}
 
 
+async def test_a_refusal_after_a_redirect_without_page_backs_off_both_hosts(
+    admin, make_vahan, make_job
+):
+    await make_job(urls(2))
+    vahan = await make_vahan()
+    grant = (await vahan.next()).json()
+    await vahan.result(
+        grant["attempt"]["id"],
+        status="failed",
+        http_status=429,
+        final_url=f"{OTHER}/landing",
+        retry_after_s=60,
+    )
+    entries = (await admin.get("/api/rate-state")).json()["entries"]
+    assert {e["host"] for e in entries} == {"quotes.example.com", "other.example.net"}
+
+
 async def unreadable(vahan, grant, **extra):
     return await vahan.result(
         grant["attempt"]["id"], status="blocked", error="robots_unavailable", **extra

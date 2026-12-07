@@ -56,7 +56,11 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         if job.status != JobStatus.paused.value:
             job.status = (JobStatus.running if job.started_at else JobStatus.queued).value
         return
-    done = (JobStatus.partially_completed if tally.get("failed") else JobStatus.completed).value
+    done = (
+        JobStatus.partially_completed
+        if (tally.get("failed") or tally.get("blocked"))
+        else JobStatus.completed
+    ).value
     if job.status != done:
         await _finish(session, job, done)
 
@@ -71,7 +75,7 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
     if first_time:
         source.total_runs += 1
     source.last_run_at, source.last_run_status = utcnow(), status
-    if status != JobStatus.aborted.value:
+    if status != JobStatus.aborted.value and job.total_pages > 0:
         follow_up = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
         if (
             follow_up is not None
@@ -324,7 +328,8 @@ async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) 
 
 
 async def ignore_failed(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
-    targets = await _chosen(session, job, ("failed",), target_ids)
+    statuses = ("failed",) if target_ids is None else ("failed", "blocked")
+    targets = await _chosen(session, job, statuses, target_ids)
     for target in targets:
         target.status = "ignored"
     await evaluate(session, job)
@@ -334,8 +339,9 @@ async def ignore_failed(session: AsyncSession, job: Job, target_ids: list[UUID] 
 async def split_failed(
     session: AsyncSession, job: Job, user_id: UUID, target_ids: list[UUID] | None
 ) -> Job:
-    """A separate, prepared job for the failed endpoints."""
-    targets = await _chosen(session, job, ("failed",), target_ids)
+    """A separate, prepared job for failed (or selected blocked) endpoints."""
+    statuses = ("failed",) if target_ids is None else ("failed", "blocked")
+    targets = await _chosen(session, job, statuses, target_ids)
     if not targets:
         raise _conflict("There are no failed endpoints to move.", job)
     new = Job(

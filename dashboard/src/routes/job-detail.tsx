@@ -39,7 +39,7 @@ import { toast } from "@/lib/toast";
 import { absolute, attemptMs, bytes, duration, hostOf, plural, shortHash, words } from "@/lib/utils";
 
 type Pane = "targets" | "attempts" | "pages";
-type TargetFilter = "all" | "pending" | "running" | "succeeded" | "failed" | "ignored";
+type TargetFilter = "all" | "pending" | "running" | "succeeded" | "failed" | "blocked" | "ignored";
 
 const ENDED = ["completed", "partially_completed", "aborted"];
 
@@ -101,6 +101,7 @@ export function JobDetail() {
   };
   const pending = (job.counts.pending ?? 0) + (job.counts.running ?? 0);
   const failed = job.counts.failed ?? 0;
+  const blocked = job.counts.blocked ?? 0;
   const usable = devices.filter((d) => d.status === "paired" && d.online && !d.paused && d.sandbox_status === "ok");
   const hostsInJob = new Set(job.targets.filter((t) => t.status === "pending" || t.status === "running").map((t) => hostOf(t.url)));
   const waitingOn = hosts.filter((h) => hostsInJob.has(h.host));
@@ -216,7 +217,13 @@ export function JobDetail() {
         {job.status === "partially_completed" && (
           <Alert variant="warn">
             <AlertTriangle />
-            <AlertTitle>{plural(failed, "page")} failed</AlertTitle>
+            <AlertTitle>
+              {failed > 0 && blocked > 0
+                ? `${plural(failed, "page")} failed, ${blocked.toLocaleString()} blocked`
+                : blocked > 0
+                  ? `${plural(blocked, "page")} blocked`
+                  : `${plural(failed, "page")} failed`}
+            </AlertTitle>
             <AlertDescription>
               Nothing retries by itself, because every retry is another request to the site. Below, retry
               them, ignore them, or move them to a new job.
@@ -304,11 +311,11 @@ function Targets({
     () => (filter === "all" ? job.targets : job.targets.filter((t) => t.status === filter)),
     [job.targets, filter],
   );
-  const failedPicked = [...picked].filter((id) => job.targets.find((t) => t.id === id)?.status === "failed");
   const retryable = [...picked].filter((id) => ["failed", "blocked"].includes(job.targets.find((t) => t.id === id)?.status ?? ""));
   const failed = job.counts.failed ?? 0;
+  const blocked = job.counts.blocked ?? 0;
   const canAdd = job.status !== "aborted";
-  const FILTERS: TargetFilter[] = ["all", "pending", "running", "succeeded", "failed", "ignored"];
+  const FILTERS: TargetFilter[] = ["all", "pending", "running", "succeeded", "failed", "blocked", "ignored"];
 
   const toggle = (id: string, on: boolean) =>
     setPicked((prev) => {
@@ -347,10 +354,16 @@ function Targets({
         )}
       </div>
 
-      {(failed > 0 || picked.size > 0) && job.status !== "aborted" && job.status !== "prepared" && (
+      {(failed > 0 || blocked > 0 || picked.size > 0) && job.status !== "aborted" && job.status !== "prepared" && (
         <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm">
           <span className="mr-2">
-            {picked.size > 0 ? `${picked.size} selected` : `${plural(failed, "page")} failed`}
+            {picked.size > 0
+              ? `${picked.size} selected`
+              : failed > 0 && blocked > 0
+                ? `${plural(failed, "page")} failed, ${blocked.toLocaleString()} blocked`
+                : blocked > 0
+                  ? `${plural(blocked, "page")} blocked`
+                  : `${plural(failed, "page")} failed`}
           </span>
           {picked.size === 0 && failed > 0 && (
             <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => retry(null)}>
@@ -358,12 +371,10 @@ function Targets({
             </WriteButton>
           )}
           {retryable.length > 0 && (
-            <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => retry(retryable)}>
-              <RotateCcw /> Retry selected
-            </WriteButton>
-          )}
-          {failedPicked.length > 0 && (
             <>
+              <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => retry(retryable)}>
+                <RotateCcw /> Retry selected
+              </WriteButton>
               <WriteButton size="sm" variant="outline" disabled={busy} onClick={() => setIgnoring(true)}>
                 Ignore selected
               </WriteButton>
@@ -373,7 +384,7 @@ function Targets({
                 disabled={busy}
                 onClick={async () => {
                   const next = await run(
-                    () => api<{ id: string }>("POST", `/jobs/${job.id}/split-failed`, { target_ids: failedPicked }),
+                    () => api<{ id: string }>("POST", `/jobs/${job.id}/split-failed`, { target_ids: retryable }),
                     "Moved them to a new job.",
                   );
                   clear();
@@ -465,10 +476,10 @@ function Targets({
       <Confirm
         open={ignoring}
         onOpenChange={setIgnoring}
-        title={`Ignore ${plural(failedPicked.length, "failed page")}?`}
+        title={`Ignore ${plural(retryable.length, "page")}?`}
         confirm="Ignore them"
         onConfirm={async () => {
-          await run(() => api("POST", `/jobs/${job.id}/ignore-failed`, { target_ids: failedPicked }), "Ignored.");
+          await run(() => api("POST", `/jobs/${job.id}/ignore-failed`, { target_ids: retryable }), "Ignored.");
           clear();
           onChanged();
         }}

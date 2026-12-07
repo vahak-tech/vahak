@@ -19,9 +19,11 @@ from vahak.models import (
     PairingCode,
     RateLimitState,
     Source,
+    SourceRateLimit,
 )
 from vahak.services import jobs, rate_limits, settings, source_state, trail
 from vahak.services.access import get_owned
+from vahak.services.urls import host_of
 
 log = logging.getLogger("vahak.reaper")
 HEARTBEAT_LIFE = timedelta(hours=48)
@@ -100,7 +102,14 @@ async def prune(session: AsyncSession, now: datetime) -> None:
         command.status = "expired"
     await session.execute(
         delete(DeviceCommand).where(
-            DeviceCommand.status == "expired", DeviceCommand.expires_at < now - EXPIRED_COMMAND_LIFE
+            (
+                (DeviceCommand.status == "expired")
+                & (DeviceCommand.expires_at < now - EXPIRED_COMMAND_LIFE)
+            )
+            | (
+                (DeviceCommand.status == "acked")
+                & (DeviceCommand.acked_at < now - EXPIRED_COMMAND_LIFE)
+            )
         )
     )
     await session.execute(delete(AdminSession).where(AdminSession.expires_at < now))
@@ -145,8 +154,28 @@ async def prune(session: AsyncSession, now: datetime) -> None:
         await session.delete(device)
 
 
+async def _affected_sources(session: AsyncSession, ended_hosts: set[str]) -> list[Source]:
+    by_rule = select(SourceRateLimit.source_id).where(
+        SourceRateLimit.scope == "host", SourceRateLimit.name.in_(ended_hosts)
+    )
+    active_targets = await session.execute(
+        select(Job.source_id, JobTarget.url)
+        .join(JobTarget, (Job.org_id == JobTarget.org_id) & (Job.id == JobTarget.job_id))
+        .where(JobTarget.status.in_(("pending", "running")))
+    )
+    by_target = {source_id for source_id, url in active_targets if host_of(url) in ended_hosts}
+    by_rule_ids = set(await session.scalars(by_rule))
+    all_sources = list(await session.scalars(select(Source)))
+    return [
+        s
+        for s in all_sources
+        if s.id in by_rule_ids or s.id in by_target or host_of(s.base_url) in ended_hosts
+    ]
+
+
 async def run_once(state, now: datetime | None = None) -> list[Attempt]:
     now = now or utcnow()
+    ended_hosts: set[str] = set()
     async with state.db.write() as session:
         lost = await close_lost(session, timedelta(seconds=state.config.lost_after_s), now)
         held = await session.scalars(
@@ -154,19 +183,28 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
         )
         for egress in list(held):
             await rate_limits.refresh_in_flight(session, egress, now)
+        expired_backoffs = await session.scalars(
+            select(RateLimitState).where(
+                RateLimitState.scope == "host",
+                RateLimitState.backoff_until.is_not(None),
+                RateLimitState.backoff_until <= now,
+            )
+        )
+        for row in list(expired_backoffs):
+            row.backoff_until = None
+            state.memory.backoffs.discard((row.name, row.egress_ip))
+            ended_hosts.add(row.name)
         await prune(session, now)
 
-    # Tell Vahans when a timed backoff has ended.
-    ended = []
-    async with state.db.read() as session:
-        for host, egress in list(state.memory.backoffs):
-            row = await rate_limits.entry(session, "host", host, egress)
-            if rate_limits.condition(row, now)[0] != "backing_off":
-                state.memory.backoffs.discard((host, egress))
-                ended.append(host)
-        if ended:
-            for source in await session.scalars(select(Source)):
+    # Tell Vahans and dashboards when a timed backoff has ended.
+    if ended_hosts:
+        affected_orgs = set()
+        async with state.db.read() as session:
+            for source in await _affected_sources(session, ended_hosts):
+                affected_orgs.add(source.org_id)
                 await source_state.publish(session, state.hub, source.org_id, source.id)
+        for org_id in affected_orgs:
+            state.hub.publish(org_id, "host", org_id)
 
     for attempt in lost:
         state.hub.publish(attempt.org_id, "attempt", attempt.id)

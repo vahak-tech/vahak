@@ -223,6 +223,9 @@ class RateLimitState(Base):
     last_request_at: Mapped[datetime | None]
     in_flight: Mapped[int] = mapped_column(default=0)
     backoff_until: Mapped[datetime | None]
+    refusal_count: Mapped[int] = mapped_column(default=0)
+    crawl_delay_ms: Mapped[int] = mapped_column(default=0)
+    crawl_delay_until: Mapped[datetime | None]
 
 
 class UsageCounter(Base):

@@ -49,12 +49,13 @@ async def _page_of(session: AsyncSession, org_id: UUID, attempt_id: UUID) -> UUI
     return page.id if page else None
 
 
-def _hosts(url: str, record: PageRecord | None) -> list[str]:
+def _hosts(url: str, final_url: str | None, record: PageRecord | None) -> list[str]:
     """The host that was granted and, after a redirect to another, the one that answered."""
     hosts = [host_of(url)]
-    if record and record.final_url:
+    answered_url = final_url or (record.final_url if record else None)
+    if answered_url:
         try:
-            answered = host_of(record.final_url)
+            answered = host_of(answered_url)
         except ValueError:
             return hosts
         if answered and answered not in hosts:
@@ -173,7 +174,7 @@ async def apply(
 
     job = await get_owned(session, Job, device.org_id, attempt.job_id)
     target = await get_owned(session, JobTarget, device.org_id, attempt.target_id)
-    hosts = _hosts(target.url, body.page)
+    hosts = _hosts(target.url, body.final_url, body.page)
     host = hosts[0]
     egress = attempt.egress_ip
     voided = body.status == ResultStatus.blocked and body.error in VOIDING_ERRORS
@@ -261,7 +262,7 @@ async def apply(
             changed = True
         elif status == "succeeded" and not http_error:
             for name in hosts:
-                memory.refusals.pop((name, egress), None)
+                await rate_limits.reset_refusals(session, memory, name, egress)
     follow_up_id: UUID | None = None
     follow_up_nudge = False
     if not voided and body.extracted_endpoints:

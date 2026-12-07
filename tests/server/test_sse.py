@@ -28,7 +28,10 @@ class Pilot:
         )
         token = response.cookies[sessions.COOKIE]
         self.client.headers.update(
-            {"Cookie": f"{sessions.COOKIE}={token}", "X-CSRF-Token": response.json()["csrf_token"]}
+            {
+                "Cookie": f"{sessions.COOKIE}={token}",
+                "X-CSRF-Token": response.json()["csrf_token"],
+            }
         )
         return self.client
 
@@ -37,9 +40,13 @@ class Pilot:
 
 
 async def pair(pilot, base, name="laptop"):
-    code = (await pilot.post("/api/pairing-codes", json={"device_name": name})).json()["code"]
+    code = (await pilot.post("/api/pairing-codes", json={"device_name": name})).json()[
+        "code"
+    ]
     client = httpx.AsyncClient(base_url=base, headers=V1, timeout=10)
-    done = (await client.post("/v1/pairing/complete", json={"code": code, **identity(name)})).json()
+    done = (
+        await client.post("/v1/pairing/complete", json={"code": code, **identity(name)})
+    ).json()
     client.headers["Authorization"] = f"Bearer {done['token']}"
     return client, done["device_id"]
 
@@ -62,7 +69,9 @@ async def test_the_stream_starts_with_hello_and_shows_the_device_online(live_ser
             events = source.aiter_sse()
             name, hello = await next_event(events)
             assert name == "hello"
-            assert hello["heartbeat_interval_s"] == 15 and hello["ping_interval_s"] == 20
+            assert (
+                hello["heartbeat_interval_s"] == 15 and hello["ping_interval_s"] == 20
+            )
             device = (await pilot.get(f"/api/devices/{device_id}")).json()
             assert device["online"] and device["stream_open"]
 
@@ -82,19 +91,118 @@ async def test_commands_arrive_are_resent_until_acked_and_expire(live_server):
             _, again = await next_event(events, "command")
             assert again["id"] == first["id"]  # not acked, so resent
             ack = f"/v1/commands/{first['id']}/ack"
-            assert (await vahan.post(ack, json={"status": "received"})).status_code == 204
-            assert (await vahan.post(ack, json={"status": "completed"})).status_code == 204
+            assert (
+                await vahan.post(ack, json={"status": "received"})
+            ).status_code == 204
+            assert (
+                await vahan.post(ack, json={"status": "completed"})
+            ).status_code == 204
             assert (await vahan.post(ack, json={"status": "failed"})).status_code == 204
             await pilot.post(f"/api/devices/{device_id}/resume")
             _, live = await next_event(events, "command")
             assert live["type"] == "resume"
         async with state.db.read() as session:
-            row = await session.scalar(select(DeviceCommand).where(DeviceCommand.type == "pause"))
+            row = await session.scalar(
+                select(DeviceCommand).where(DeviceCommand.type == "pause")
+            )
         assert row.status == "acked"  # the first final status won
         await reaper.run_once(state, utcnow() + timedelta(minutes=11))
         async with state.db.read() as session:
-            statuses = {r.type: r.status for r in await session.scalars(select(DeviceCommand))}
+            statuses = {
+                r.type: r.status for r in await session.scalars(select(DeviceCommand))
+            }
         assert statuses == {"pause": "acked", "resume": "expired"}
+        device = (await pilot.get(f"/api/devices/{device_id}")).json()
+        assert device["paused"] is False
+
+
+async def test_paused_device_survives_command_expiry_and_syncs_on_heartbeat(
+    live_server,
+):
+    app, base = live_server
+    state = app.state.vahak
+    async with Pilot(base) as pilot:
+        vahan, device_id = await pair(pilot, base)
+        await pilot.post(f"/api/devices/{device_id}/pause")
+        # Expire the pause command before the offline device connects.
+        await reaper.run_once(state, utcnow() + timedelta(minutes=11))
+        device = (await pilot.get(f"/api/devices/{device_id}")).json()
+        assert device["paused"] is True
+        hb = await vahan.post(
+            "/v1/heartbeat",
+            json={
+                "at": "2026-11-28T10:00:00+00:00",
+                "cpu_percent": 1,
+                "ram_percent": 1,
+                "paused": False,
+                "sandbox": {"status": "ok"},
+            },
+        )
+        assert hb.status_code == 200
+        assert hb.json()["paused"] is True
+        # Also verify the server refuses grants while paused.
+        assert (await vahan.post("/v1/attempts/next", json={})).status_code == 204
+
+        await pilot.post(f"/api/devices/{device_id}/resume")
+        await reaper.run_once(state, utcnow() + timedelta(minutes=22))
+        device = (await pilot.get(f"/api/devices/{device_id}")).json()
+        assert device["paused"] is False
+        hb2 = await vahan.post(
+            "/v1/heartbeat",
+            json={
+                "at": "2026-11-28T10:00:00+00:00",
+                "cpu_percent": 1,
+                "ram_percent": 1,
+                "paused": True,
+                "sandbox": {"status": "ok"},
+            },
+        )
+        assert hb2.status_code == 200
+        assert hb2.json()["paused"] is False
+
+
+async def test_backoff_expiry_after_memory_clear_pushes_source_state(live_server):
+    app, base = live_server
+    state = app.state.vahak
+    async with Pilot(base) as pilot:
+        vahan, _ = await pair(pilot, base)
+        source = (
+            await pilot.post(
+                "/api/sources", json={"name": "s", "base_url": "https://example.com"}
+            )
+        ).json()
+        await pilot.post(
+            "/api/jobs",
+            json={
+                "source_id": source["id"],
+                "urls": ["https://example.com/1", "https://example.com/2"],
+            },
+        )
+        await vahan.post(
+            "/v1/heartbeat",
+            json={
+                "at": "2026-11-28T10:00:00+00:00",
+                "cpu_percent": 1,
+                "ram_percent": 1,
+                "sandbox": {"status": "ok"},
+            },
+        )
+        async with aconnect_sse(vahan, "GET", "/v1/events") as stream:
+            events = stream.aiter_sse()
+            await next_event(events, "hello")
+            grant = (await vahan.post("/v1/attempts/next", json={})).json()
+            await next_event(events, "source_state")
+            await vahan.post(
+                f"/v1/attempts/{grant['attempt']['id']}/result",
+                json={"status": "failed", "http_status": 429, "retry_after_s": 30},
+            )
+            backing = await next_event(events, "source_state")
+            assert backing[1]["hosts"][0]["state"] == "backing_off"
+            # Wipe RateMemory to simulate a restart, then let the reaper expire the backoff.
+            state.memory.backoffs.clear()
+            await reaper.run_once(state, utcnow() + timedelta(seconds=31))
+            _, recovered = await next_event(events, "source_state")
+            assert recovered["hosts"][0]["state"] == "healthy"
 
 
 async def test_a_new_stream_closes_the_old_one_and_revoking_closes_it(live_server):
@@ -123,7 +231,8 @@ async def test_job_available_and_source_state_reach_the_vahan(live_server):
             await next_event(events, "hello")
             source = (
                 await pilot.post(
-                    "/api/sources", json={"name": "s", "base_url": "https://example.com"}
+                    "/api/sources",
+                    json={"name": "s", "base_url": "https://example.com"},
                 )
             ).json()
             await pilot.post(

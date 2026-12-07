@@ -298,7 +298,7 @@ async def test_robots_blocked_results_are_not_billed(state, admin, make_vahan, m
     assert await counted(state) == (1, 1)
     detail = (await admin.get(f"/api/jobs/{job['id']}")).json()
     assert sorted(t["status"] for t in detail["targets"]) == ["blocked", "succeeded"]
-    assert detail["status"] == "completed"
+    assert detail["status"] == "partially_completed"
     # A blocked endpoint is retried only when it is named.
     assert (await admin.post(f"/api/jobs/{job['id']}/retry-failed", json={})).json()["counts"][
         "blocked"
@@ -308,6 +308,75 @@ async def test_robots_blocked_results_are_not_billed(state, admin, make_vahan, m
         f"/api/jobs/{job['id']}/retry-failed", json={"target_ids": [blocked["id"]]}
     )
     assert reopened.json()["status"] == "running"
+
+
+async def test_all_blocked_job_is_partially_completed_and_blocked_targets_can_be_split_or_ignored(
+    admin, make_vahan, make_job
+):
+    job = await make_job(urls(2), rules=[("host", "quotes.example.com", 0, 1)])
+    follow = (
+        await admin.post(
+            "/api/jobs",
+            json={
+                "source_id": job["source_id"],
+                "urls": urls(1, "https://quotes.example.com/follow"),
+                "start": False,
+                "parent_job_id": job["id"],
+                "start_mode": "after_endpoints",
+            },
+        )
+    ).json()
+    vahan = await make_vahan()
+    for _ in range(2):
+        grant = (await vahan.next()).json()
+        await vahan.result(grant["attempt"]["id"], status="blocked", error="blocked_by_owner")
+
+    detail = (await admin.get(f"/api/jobs/{job['id']}")).json()
+    assert detail["status"] == "partially_completed"
+    assert detail["counts"] == {"blocked": 2}
+    # Follow-up stays prepared because the parent did not complete cleanly.
+    assert (await admin.get(f"/api/jobs/{follow['id']}")).json()["status"] == "prepared"
+
+    blocked_ids = [t["id"] for t in detail["targets"]]
+    split = await admin.post(
+        f"/api/jobs/{job['id']}/split-failed", json={"target_ids": [blocked_ids[0]]}
+    )
+    assert split.status_code == 201 and split.json()["counts"] == {"pending": 1}
+    ignored = await admin.post(
+        f"/api/jobs/{job['id']}/ignore-failed", json={"target_ids": [blocked_ids[1]]}
+    )
+    assert ignored.json()["status"] == "completed"
+
+
+async def test_rate_state_escalation_and_crawl_delay_survive_memory_reset(
+    state, make_vahan, make_job
+):
+    await make_job(urls(6), rules=[("host", "quotes.example.com", 0, 1)])
+    vahan = await make_vahan()
+    seen = []
+    for _ in range(3):
+        grant = (await vahan.next()).json()
+        await vahan.result(grant["attempt"]["id"], status="failed", http_status=503)
+        async with state.db.write() as session:
+            row = await session.scalar(select(RateLimitState).where(RateLimitState.scope == "host"))
+            seen.append(round((row.backoff_until - utcnow()).total_seconds()))
+            row.backoff_until = None
+        # Simulate a server restart dropping in-memory RateMemory.
+        state.memory.refusals.clear()
+        state.memory.backoffs.clear()
+    assert seen == [30, 60, 120]
+
+    grant = (await vahan.next()).json()
+    await vahan.result(grant["attempt"]["id"], http_status=200)
+    assert state.memory.refusals == {}
+
+    # Crawl-delay survives an in-memory clear too.
+    g2 = (await vahan.next(crawl_delay_s=9)).json()
+    state.memory._crawl_delay.clear()
+    await vahan.result(g2["attempt"]["id"], http_status=200)
+    await rewind(state, seconds=9)
+    g3 = (await vahan.next()).json()
+    assert 8000 < g3["wait_ms"] <= 9000
 
 
 async def test_blocked_for_another_reason_is_a_billed_failure(state, make_vahan, make_job):

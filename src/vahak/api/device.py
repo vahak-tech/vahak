@@ -279,8 +279,9 @@ async def heartbeat(
             device.pinned_key_fingerprint = body.sandbox.pinned_key_fingerprint
             capabilities["sandbox"] = body.sandbox.model_dump(mode="json")
         device.capabilities = capabilities
+    paused_now = device.paused
     state.hub.publish(org_id, "device", caller.device.id)
-    return HeartbeatResponse(server_time=utcnow())
+    return HeartbeatResponse(server_time=utcnow(), paused=paused_now)
 
 
 @router.post("/commands/{command_id}/ack", status_code=204)

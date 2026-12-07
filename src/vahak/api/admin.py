@@ -231,23 +231,13 @@ async def _device_views(request: Request, session, org_id: UUID, rows: list[Devi
         .where(Attempt.org_id == org_id, Attempt.status == "running")
     )
     current = {r.device_id: {"attempt_id": r.id, "job_id": r.job_id, "url": r.url} for r in running}
-    switches = await session.execute(
-        select(DeviceCommand.device_id, DeviceCommand.type)
-        .where(
-            DeviceCommand.org_id == org_id,
-            DeviceCommand.type.in_(("pause", "resume")),
-            DeviceCommand.status != "expired",
-        )
-        .order_by(DeviceCommand.created_at, DeviceCommand.id)
-    )
-    paused = {row.device_id: row.type == "pause" for row in switches}
     after = timedelta(seconds=state.config.offline_after_s)
     return [
         views.device(
             d,
             online_after=after,
             connected=state.hub.is_connected(d.id),
-            paused=paused.get(d.id, False),
+            paused=d.paused,
             current=current.get(d.id),
         )
         for d in rows
@@ -291,6 +281,7 @@ async def _switch(device_id: UUID, command_type: str, request: Request, who: Adm
                 status=409,
                 details={"state": device.status},
             )
+        device.paused = command_type == "pause"
         row = commands.create(session, who.org_id, device_id, command_type, {}, who.user.id)
         trail.record(
             session,
@@ -609,7 +600,7 @@ async def unblock(body: Unblock, request: Request, who: Admin = Who):
                     "so the block cannot be lifted here.",
                 )
         row.backoff_until = None
-        state.memory.refusals.pop((body.host, body.egress_ip), None)
+        await rate_limits.reset_refusals(session, state.memory, body.host, body.egress_ip)
         trail.record(
             session,
             who.org_id,

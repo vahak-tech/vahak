@@ -30,11 +30,11 @@ def test_upgrade_from_empty_matches_the_models(tmp_path):
     assert not tables & NOT_BEFORE_THE_DEADLINE
 
 
-def test_four_migrations_in_order():
+def test_migrations_in_order():
     config = AlembicConfig()
     config.set_main_option("script_location", str(SCRIPTS))
     revisions = [r.revision for r in ScriptDirectory.from_config(config).walk_revisions()]
-    assert revisions[::-1] == ["0001", "0002", "0003", "0004"]
+    assert revisions[::-1] == ["0001", "0002", "0003", "0004", "0005"]
 
 
 def test_downgrade_and_upgrade_again(tmp_path):
