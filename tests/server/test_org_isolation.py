@@ -74,18 +74,59 @@ async def populate(app, boss):
         )
     ).json()
     grant = (await vahan.next()).json()
+    from uuid import UUID
+
+    import httpx as _httpx
+    from sqlalchemy import select
+
+    from vahak.ids import new_id, utcnow
+    from vahak.models import DeviceCommand, Export, Page
+
     code = (await boss.post("/api/pairing-codes", json={"device_name": f"{MARK}-spare"})).json()
     await boss.post(f"/api/devices/{vahan.device_id}/pause")
     state = app.state.vahak
-    from sqlalchemy import select
-
-    from vahak.models import DeviceCommand
-
+    state.s3_transport = _httpx.MockTransport(lambda req: _httpx.Response(200))
+    storage_target = (
+        await boss.post(
+            "/api/storage-targets",
+            json={
+                "name": f"{MARK}-s3",
+                "endpoint_url": "https://s3.example.com",
+                "region": "us-east-1",
+                "bucket": "iso-bucket",
+                "access_key_id": "AKIAISO1234567890",
+                "secret_access_key": "iso-secret",
+            },
+        )
+    ).json()
     async with state.db.read() as session:
         command = await session.scalar(select(DeviceCommand))
     async with client_for(app, "203.0.113.3", headers=V1) as owner:
         await owner.post("/v1/pairing/requests", json=identity("asks"))
     detail = (await boss.get(f"/api/jobs/{job['id']}")).json()
+    async with state.db.write() as session:
+        org_uuid = command.org_id
+        exp_row = Export(
+            id=new_id(),
+            org_id=org_uuid,
+            job_id=UUID(job["id"]),
+            format="zip",
+            status="ready",
+            total_pages=0,
+            created_at=utcnow(),
+        )
+        page_row = Page(
+            id=new_id(),
+            org_id=org_uuid,
+            job_id=UUID(job["id"]),
+            attempt_id=UUID(grant["attempt"]["id"]),
+            device_id=UUID(vahan.device_id),
+            client_uid="iso-page-uid",
+            url=grant["endpoint"],
+            fetched_at=utcnow(),
+        )
+        session.add(exp_row)
+        session.add(page_row)
     ids = {
         "code_id": code["id"],
         "device_id": vahan.device_id,
@@ -94,7 +135,10 @@ async def populate(app, boss):
         "job_id": job["id"],
         "target_id": detail["targets"][0]["id"],
         "request_id": code["device_id"],
+        "export_id": str(exp_row.id),
+        "page_id": str(page_row.id),
     }
+    _ = storage_target
     return vahan, ids, grant, str(command.id)
 
 
@@ -108,6 +152,7 @@ VALID_BODIES = {
         "max_concurrency": 1,
     },
     "/api/jobs/{job_id}/targets": {"urls": ["https://x.example.com/"]},
+    "/api/storage-targets/{target_id}": {"name": "taken"},
 }
 
 

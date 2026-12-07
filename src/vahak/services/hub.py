@@ -38,6 +38,7 @@ class Hub:
     def __init__(self) -> None:
         self._devices: dict[UUID, Stream] = {}
         self._dashboards: dict[UUID, set[Stream]] = {}
+        self._relays: dict[UUID, asyncio.Future[bytes]] = {}
 
     def open_device(self, device_id: UUID) -> Stream:
         """A new stream for the same device closes the old one."""
@@ -78,10 +79,41 @@ class Hub:
         for stream in list(self._dashboards.get(org_id, ())):
             stream.put(Message("change", data))
 
+    def open_relay(self, request_id: UUID) -> asyncio.Future[bytes]:
+        old = self._relays.pop(request_id, None)
+        if old is not None and not old.done():
+            old.cancel()
+        fut: asyncio.Future[bytes] = asyncio.get_running_loop().create_future()
+        self._relays[request_id] = fut
+        return fut
+
+    def resolve_relay(self, request_id: UUID, data: bytes) -> bool:
+        fut = self._relays.pop(request_id, None)
+        if fut is None or fut.done():
+            return False
+        fut.set_result(data)
+        return True
+
+    def fail_relay(self, request_id: UUID, exc: Exception) -> bool:
+        fut = self._relays.pop(request_id, None)
+        if fut is None or fut.done():
+            return False
+        fut.set_exception(exc)
+        return True
+
+    def drop_relay(self, request_id: UUID) -> None:
+        fut = self._relays.pop(request_id, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+
     def close_all(self) -> None:
         for stream in list(self._devices.values()):
             stream.close()
         for streams in self._dashboards.values():
             for stream in streams:
                 stream.close()
+        for fut in self._relays.values():
+            if not fut.done():
+                fut.cancel()
         self._devices.clear()
+        self._relays.clear()

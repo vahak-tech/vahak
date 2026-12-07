@@ -30,6 +30,13 @@ const TONES: Record<string, Tone> = {
   unsafe: "bad",
   backing_off: "warn",
   healthy: "good",
+  // storage, exports, purges
+  ready: "good",
+  partial: "warn",
+  stored: "good",
+  device: "idle",
+  s3: "good",
+  server: "good",
 };
 
 const STYLES: Record<Tone, string> = {

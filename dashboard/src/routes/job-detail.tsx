@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { download, toCsv } from "@/lib/download";
-import { AlertTriangle, ArrowLeft, Download, Pause, Play, Plus, RotateCcw, Square, Trash2 } from "lucide-react";
+import { download, downloadBlob, toCsv } from "@/lib/download";
+import { AlertTriangle, ArrowLeft, Download, Eye, Pause, Play, Plus, RotateCcw, Square, Trash2, UploadCloud } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, Figure, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { StatusBadge } from "@/components/app/status";
@@ -24,13 +24,16 @@ import {
   api,
   ApiError,
   errorText,
+  fetchBinary,
   fieldProblems,
   type Attempt,
   type Device,
+  type ExportRecord,
   type HostState,
   type Job,
   type JobDetail as JobDetailData,
   type PageRecord,
+  type PurgeRecord,
   type Target,
 } from "@/lib/api";
 import { meaningOf } from "@/lib/meanings";
@@ -553,6 +556,13 @@ function exportPages(jobId: string, pages: PageRecord[], format: "csv" | "json")
 }
 
 function Pages({ jobId }: { jobId: string }) {
+  const { busy, run } = useAction();
+  const [preview, setPreview] = useState<{ page: PageRecord; text: string } | null>(null);
+  const [loadingPageId, setLoadingPageId] = useState<string | null>(null);
+  const [purging, setPurging] = useState(false);
+  const [purgeIncludeOffloaded, setPurgeIncludeOffloaded] = useState(false);
+  const [purgeForce, setPurgeForce] = useState(false);
+
   const { data, error, loading, reload } = useQuery(
     `pages:${jobId}`,
     () => api<{ pages: PageRecord[] }>("GET", `/pages?job_id=${jobId}`),
@@ -561,21 +571,78 @@ function Pages({ jobId }: { jobId: string }) {
   if (error && !data) return <ErrorState error={error} retry={reload} />;
   if (loading && !data) return <LoadingRows rows={3} />;
   const pages = data?.pages ?? [];
+
+  async function viewPage(p: PageRecord) {
+    setLoadingPageId(p.id);
+    try {
+      const { blob } = await fetchBinary(`/pages/${p.id}/content`);
+      const text = await blob.text();
+      setPreview({ page: p, text });
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setLoadingPageId(null);
+    }
+  }
+
+  async function downloadPage(p: PageRecord) {
+    setLoadingPageId(p.id);
+    try {
+      const { blob, filename } = await fetchBinary(`/pages/${p.id}/content?download=true`);
+      downloadBlob(filename ?? `page-${p.id.slice(0, 8)}.bin`, blob);
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setLoadingPageId(null);
+    }
+  }
+
+  async function exportArchive(fmt: "zip" | "jsonl") {
+    const exp = await run(
+      () => api<ExportRecord>("POST", "/exports", { job_id: jobId, format: fmt }),
+      `Built ${fmt.toUpperCase()} export.`,
+    );
+    if (exp && exp.status === "ready") {
+      try {
+        const { blob, filename } = await fetchBinary(`/exports/${exp.id}/download`);
+        downloadBlob(filename ?? `job-${jobId.slice(0, 8)}.${fmt}`, blob);
+      } catch (problem) {
+        toast.fail(errorText(problem));
+      }
+    }
+  }
+
   return (
     <>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
         <p className="max-w-prose text-sm text-muted-foreground">
-          What the server knows about each page: status, size and a hash of the content. The page itself
-          stays on the Vahan that fetched it.
+          Metadata lives on the server while bytes stay on the Vahan (for live Data Relay) or offload to S3 / server storage.
         </p>
         {pages.length > 0 && (
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
+            <WriteButton
+              variant="outline"
+              size="sm"
+              disabled={busy}
+              onClick={async () => {
+                const res = await run(
+                  () => api<{ commands_queued: number }>("POST", `/jobs/${jobId}/push-pages`, { delete_after: false }),
+                  "Requested offload push from devices.",
+                );
+                if (res && res.commands_queued === 0) toast.done("All device pages are already offloaded.");
+              }}
+            >
+              <UploadCloud /> Push to storage
+            </WriteButton>
+            <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => exportArchive("zip")}>
+              <Download /> Export ZIP
+            </WriteButton>
             <Button variant="outline" size="sm" onClick={() => exportPages(jobId, pages, "csv")}>
-              <Download /> CSV
+              <Download /> Metadata CSV
             </Button>
-            <Button variant="outline" size="sm" onClick={() => exportPages(jobId, pages, "json")}>
-              <Download /> JSON
-            </Button>
+            <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => setPurging(true)}>
+              <Trash2 /> Purge copies
+            </WriteButton>
           </div>
         )}
       </div>
@@ -587,35 +654,130 @@ function Pages({ jobId }: { jobId: string }) {
             <TableRow>
               <TableHead>Page</TableHead>
               <TableHead>Status</TableHead>
+              <TableHead>Locations</TableHead>
               <TableHead className="text-right">Size</TableHead>
               <TableHead>Content hash</TableHead>
               <TableHead>Fetched</TableHead>
+              <TableHead />
             </TableRow>
           </TableHeader>
           <TableBody>
-            {pages.map((p) => (
-              <TableRow key={p.id}>
-                <TableCell className="max-w-md">
-                  <span className="block truncate" title={p.final_url ?? p.url}>
-                    {p.final_url && p.final_url !== p.url ? `${p.url} → ${p.final_url}` : p.url}
-                  </span>
-                </TableCell>
-                <TableCell>
-                  {p.http_status != null ? <span className="tabular-nums">HTTP {p.http_status}</span> : "—"}
-                  {p.error && <span className="ml-2 text-xs text-muted-foreground">{words(p.error)}</span>}
-                </TableCell>
-                <TableCell className="text-right tabular-nums">{bytes(p.size_bytes)}</TableCell>
-                <TableCell className="mono" title={p.content_hash ?? undefined}>
-                  {p.content_hash ? shortHash(p.content_hash) : "—"}
-                </TableCell>
-                <TableCell title={absolute(p.fetched_at)}>
-                  <Ago value={p.fetched_at} />
-                </TableCell>
-              </TableRow>
-            ))}
+            {pages.map((p) => {
+              const locs = p.locations ?? ["device"];
+              const isBusy = loadingPageId === p.id;
+              return (
+                <TableRow key={p.id}>
+                  <TableCell className="max-w-md">
+                    <span className="block truncate" title={p.final_url ?? p.url}>
+                      {p.final_url && p.final_url !== p.url ? `${p.url} → ${p.final_url}` : p.url}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    {p.http_status != null ? <span className="tabular-nums">HTTP {p.http_status}</span> : "—"}
+                    {p.error && <span className="ml-2 text-xs text-muted-foreground">{words(p.error)}</span>}
+                  </TableCell>
+                  <TableCell>
+                    <div className="flex flex-wrap gap-1">
+                      {locs.length === 0 ? (
+                        <StatusBadge value="expired" label="Purged" />
+                      ) : (
+                        locs.map((loc) => <StatusBadge key={loc} value={loc} label={loc.toUpperCase()} />)
+                      )}
+                    </div>
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{bytes(p.size_bytes)}</TableCell>
+                  <TableCell className="mono" title={p.content_hash ?? undefined}>
+                    {p.content_hash ? shortHash(p.content_hash) : "—"}
+                  </TableCell>
+                  <TableCell title={absolute(p.fetched_at)}>
+                    <Ago value={p.fetched_at} />
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="inline-flex gap-1">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={isBusy || locs.length === 0}
+                        onClick={() => viewPage(p)}
+                        title="Fetch and preview content"
+                      >
+                        <Eye className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={isBusy || locs.length === 0}
+                        onClick={() => downloadPage(p)}
+                        title="Download content"
+                      >
+                        <Download className="size-3.5" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       )}
+
+      <Dialog open={preview !== null} onOpenChange={(open) => !open && setPreview(null)}>
+        <DialogContent className="sm:max-w-3xl">
+          <DialogHeader>
+            <DialogTitle className="truncate">{preview?.page.final_url ?? preview?.page.url}</DialogTitle>
+            <DialogDescription>
+              {bytes(preview?.page.size_bytes ?? null)} · {preview?.page.content_hash ? shortHash(preview.page.content_hash) : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <pre className="max-h-[60vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">
+            {preview?.text}
+          </pre>
+          <DialogFooter>
+            {preview && (
+              <Button variant="outline" onClick={() => downloadPage(preview.page)}>
+                <Download /> Download
+              </Button>
+            )}
+            <Button onClick={() => setPreview(null)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Confirm
+        open={purging}
+        onOpenChange={setPurging}
+        title="Purge scraped copies for this job?"
+        confirm="Purge copies"
+        destructive
+        onConfirm={async () => {
+          const res = await run(
+            () =>
+              api<PurgeRecord>("POST", "/purges", {
+                scope: "job",
+                target_id: jobId,
+                include_offloaded: purgeIncludeOffloaded,
+                force: purgeForce,
+              }),
+            "Purge request created.",
+          );
+          if (res) {
+            setPurging(false);
+            reload();
+          }
+        }}
+      >
+        <div className="grid gap-3 pt-1">
+          <p>Queues deletion of local buffer copies held on Vahan devices.</p>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={purgeIncludeOffloaded} onCheckedChange={(v) => setPurgeIncludeOffloaded(v === true)} />
+            Also delete offloaded S3 and server copies
+          </label>
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={purgeForce} onCheckedChange={(v) => setPurgeForce(v === true)} />
+            Force purge even if pages are not offloaded yet
+          </label>
+        </div>
+      </Confirm>
     </>
   );
 }

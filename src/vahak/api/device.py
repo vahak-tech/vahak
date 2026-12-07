@@ -12,15 +12,27 @@ from vahak.api.deps import Caller, app_state
 from vahak.api.errors import ApiError, not_found, too_many
 from vahak.api.netutil import egress_key
 from vahak.ids import utcnow
-from vahak.models import Attempt, Bundle, Device, DeviceCommand, Heartbeat, Job
+from vahak.models import (
+    Attempt,
+    Bundle,
+    Device,
+    DeviceCommand,
+    Heartbeat,
+    Job,
+    Page,
+    PageCopy,
+    RelayRequest,
+)
 from vahak.services import (
     bundles,
     commands,
     grants,
     pairing,
+    purges,
     results,
     settings,
     source_state,
+    storage,
     trail,
 )
 from vahak.services.access import get_owned, owned
@@ -47,6 +59,8 @@ from vahak_protocol.pairing import (
     ServerBlock,
     TokenRotateResponse,
 )
+from vahak_protocol.purge import PurgeAckRequest, PurgedLocalNotice
+from vahak_protocol.relay import PageContentUploadResponse, RelayUploadResponse
 from vahak_protocol.sandbox import BUNDLE_SIGNATURE_HEADER, PilotKey, key_fingerprint
 from vahak_protocol.version import is_compatible
 
@@ -177,7 +191,13 @@ async def attempt_result(
     org_id = caller.device.org_id
     async with state.db.write() as session:
         outcome = await results.apply(
-            session, state.memory, caller.device, attempt_id, body, utcnow()
+            session,
+            state.memory,
+            caller.device,
+            attempt_id,
+            body,
+            utcnow(),
+            mode=state.config.mode,
         )
     state.hub.publish(org_id, "attempt", attempt_id)
     state.hub.publish(org_id, "job", outcome.job_id)
@@ -303,6 +323,18 @@ async def ack_command(
             else:
                 # The first final status wins.
                 command.status, command.acked_at = "acked", utcnow()
+                if command.type == "push_pages":
+                    raw_req_id = (command.payload or {}).get("request_id")
+                    if raw_req_id:
+                        try:
+                            req_row = await session.get(RelayRequest, UUID(str(raw_req_id)))
+                        except ValueError:
+                            req_row = None
+                        if req_row is not None and req_row.org_id == org_id and req_row.status == "pending":
+                            req_row.status = (
+                                "completed" if body.status == AckStatus.completed else "failed"
+                            )
+                            req_row.completed_at = utcnow()
                 if body.status == AckStatus.failed:
                     trail.record(
                         session,
@@ -316,6 +348,122 @@ async def ack_command(
                         reason=body.detail,
                     )
     state.hub.publish(org_id, "device", caller.device.id)
+    return Response(status_code=204)
+
+
+MAX_PAGE_UPLOAD_BYTES = 64 * 1024 * 1024
+
+
+@router.post("/relay/{request_id}")
+async def upload_relay(
+    request_id: UUID,
+    request: Request,
+    caller: Caller = Depends(deps.device),
+) -> RelayUploadResponse:
+    """Ephemeral Data Relay upload: verify, stream to waiting admin, store nothing."""
+    state = app_state(request)
+    org_id = caller.device.org_id
+    raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_PAGE_UPLOAD_BYTES:
+        raise ApiError(ErrorCode.payload_too_large, "Uploaded page exceeds size limit.")
+
+    now = utcnow()
+    async with state.db.write() as session:
+        req = await get_owned(session, RelayRequest, org_id, request_id)
+        if req.device_id != caller.device.id or req.kind != "fetch":
+            raise not_found()
+        if req.status != "pending":
+            raise ApiError(ErrorCode.conflict, "Relay request is no longer pending.")
+        if req.expires_at <= now:
+            req.status = "expired"
+            state.hub.fail_relay(req.id, TimeoutError("Relay request expired."))
+            raise ApiError(ErrorCode.gone, "Relay request expired.")
+
+        page = await get_owned(session, Page, org_id, req.page_id)
+        digest = storage.verify_page_digest(page, raw_bytes)
+        req.status = "completed"
+        req.completed_at = now
+        device_copies = list(
+            await session.scalars(
+                owned(PageCopy, org_id).where(
+                    PageCopy.page_id == page.id,
+                    PageCopy.location == "device",
+                    PageCopy.deleted_at.is_(None),
+                )
+            )
+        )
+        for c in device_copies:
+            c.downloaded_at = now
+
+    state.hub.resolve_relay(request_id, raw_bytes)
+    return RelayUploadResponse(received_bytes=len(raw_bytes), content_hash=f"sha256:{digest}")
+
+
+@router.post("/pages/{page_id}/content")
+async def upload_page_content(
+    page_id: UUID,
+    request: Request,
+    caller: Caller = Depends(deps.device),
+) -> PageContentUploadResponse:
+    """Offload a page's bytes to S3 and/or self-hosted server storage."""
+    state = app_state(request)
+    org_id = caller.device.org_id
+    raw_bytes = await request.body()
+    if len(raw_bytes) > MAX_PAGE_UPLOAD_BYTES:
+        raise ApiError(ErrorCode.payload_too_large, "Uploaded page exceeds size limit.")
+
+    async with state.db.write() as session:
+        page = await get_owned(session, Page, org_id, page_id)
+        if page.device_id != caller.device.id:
+            raise not_found()
+        stored = await storage.offload_page_bytes(
+            session, state, page, raw_bytes, require_destination=True
+        )
+        job_id = page.job_id
+
+    state.hub.publish(org_id, "job", job_id)
+    return PageContentUploadResponse(page_id=page_id, stored_locations=stored, deleted_local=False)
+
+
+@router.post("/purges/{purge_request_id}/ack", status_code=204)
+async def ack_purge(
+    purge_request_id: UUID,
+    body: PurgeAckRequest,
+    request: Request,
+    caller: Caller = Depends(deps.device),
+) -> Response:
+    state = app_state(request)
+    org_id = caller.device.org_id
+    async with state.db.write() as session:
+        purge = await purges.ack_purge(
+            session,
+            org_id=org_id,
+            device_id=caller.device.id,
+            purge_request_id=purge_request_id,
+            deleted_uids=body.deleted_uids,
+            missing_uids=body.missing_uids,
+        )
+    state.hub.publish(org_id, "purge", purge.id)
+    return Response(status_code=204)
+
+
+@router.post("/pages/purged", status_code=204)
+async def report_purged(
+    body: PurgedLocalNotice,
+    request: Request,
+    caller: Caller = Depends(deps.device),
+) -> Response:
+    state = app_state(request)
+    org_id = caller.device.org_id
+    async with state.db.write() as session:
+        count = await purges.mark_local_purged(
+            session,
+            org_id=org_id,
+            device_id=caller.device.id,
+            client_uids=body.client_uids,
+        )
+    if count:
+        state.hub.publish(org_id, "device", caller.device.id)
     return Response(status_code=204)
 
 

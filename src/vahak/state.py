@@ -1,6 +1,7 @@
 """What one running server holds."""
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from vahak.auth.keys import Keys, load_master_key
 from vahak.auth.limits import Limits
@@ -18,6 +19,7 @@ class AppState:
     hub: Hub = field(default_factory=Hub)
     memory: RateMemory = field(default_factory=RateMemory)
     limits: Limits = field(default_factory=Limits)
+    s3_transport: Any = None
 
     @classmethod
     def open(cls, config: Config) -> "AppState":

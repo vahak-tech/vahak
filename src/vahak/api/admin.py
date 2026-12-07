@@ -2,7 +2,9 @@
 
 import asyncio
 import base64
+from collections import defaultdict
 from datetime import timedelta
+from typing import Literal
 from urllib.parse import unquote
 from uuid import UUID
 
@@ -11,40 +13,50 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
+from vahak import config
 from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError, not_found
 from vahak.auth import sessions
-from vahak.ids import utcnow
+from vahak.ids import new_id, utcnow
 from vahak.models import (
     Attempt,
     Bundle,
     Device,
     DeviceCommand,
     Event,
+    Export,
     Job,
     JobTarget,
     Page,
+    PageCopy,
     PairingCode,
+    PurgeRequest,
     RateLimitState,
+    RelayRequest,
     Source,
     SourceRateLimit,
+    StorageTarget,
 )
 from vahak.services import (
     bundles,
     commands,
+    exports,
     jobs,
     pairing,
+    purges,
     rate_limits,
     source_state,
+    storage,
     trail,
 )
 from vahak.services.access import get_owned, owned
 from vahak.services.nudge import job_available
 from vahak.services.psl import registrable_domain, to_ascii
 from vahak.services.urls import check_url, host_of
-from vahak_protocol.common import BlockPolicy, Scope, StartMode
+from vahak_protocol.common import BlockPolicy, CommandType, Scope, StartMode, StorageMode
 from vahak_protocol.errors import ErrorCode
+from vahak_protocol.relay import FetchPagePayload
 from vahak_protocol.sandbox import BUNDLE_SIGNATURE_HEADER, BundleRef
 
 router = APIRouter(prefix="/api", dependencies=[Depends(deps.admin)])
@@ -67,6 +79,10 @@ class NewSource(Strict):
     name: str = Field(min_length=1, max_length=200)
     base_url: str
     block_policy: BlockPolicy = BlockPolicy.auto
+    store_on_server: bool = False
+    storage_target_id: UUID | None = None
+    storage_mode: StorageMode | None = None
+    storage_interval: int | None = Field(default=None, ge=30, le=86_400)
 
     _url = field_validator("base_url")(_checked_url)
 
@@ -77,11 +93,53 @@ class SourceChange(Strict):
     params: dict | None = None
     base_url: str | None = None
     block_policy: BlockPolicy | None = None
+    store_on_server: bool | None = None
+    storage_target_id: UUID | None = None
+    storage_mode: StorageMode | None = None
+    storage_interval: int | None = Field(default=None, ge=30, le=86_400)
 
     @field_validator("base_url")
     @classmethod
     def _url(cls, value):
         return None if value is None else check_url(value)
+
+
+class NewStorageTarget(Strict):
+    name: str = Field(min_length=1, max_length=120)
+    endpoint_url: str = Field(min_length=1, max_length=512)
+    region: str = Field(min_length=1, max_length=64)
+    bucket: str = Field(min_length=1, max_length=255)
+    prefix: str = Field(default="", max_length=255)
+    access_key_id: str = Field(min_length=1, max_length=256)
+    secret_access_key: str = Field(min_length=1, max_length=512)
+
+
+class StorageTargetChange(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    endpoint_url: str | None = Field(default=None, min_length=1, max_length=512)
+    region: str | None = Field(default=None, min_length=1, max_length=64)
+    bucket: str | None = Field(default=None, min_length=1, max_length=255)
+    prefix: str | None = Field(default=None, max_length=255)
+    access_key_id: str | None = Field(default=None, min_length=1, max_length=256)
+    secret_access_key: str | None = Field(default=None, min_length=1, max_length=512)
+
+
+class PushPagesInput(Strict):
+    delete_after: bool = False
+
+
+class NewExport(Strict):
+    job_id: UUID | None = None
+    source_id: UUID | None = None
+    format: Literal["zip", "jsonl"] = "zip"
+    storage_target_id: UUID | None = None
+
+
+class NewPurge(Strict):
+    scope: Literal["page", "job", "source", "device"]
+    target_id: UUID
+    include_offloaded: bool = False
+    force: bool = False
 
 
 class RateRuleInput(Strict):
@@ -347,19 +405,52 @@ async def list_sources(request: Request, who: Admin = Who):
         return {"sources": [await _source_view(session, who.org_id, r) for r in list(rows)]}
 
 
+async def _validate_source_storage(
+    session,
+    state,
+    org_id: UUID,
+    *,
+    store_on_server: bool,
+    storage_target_id: UUID | None,
+    storage_mode: str | None,
+) -> str | None:
+    if store_on_server and state.config.mode != config.SELF_HOSTED:
+        raise ApiError(
+            ErrorCode.invalid_request,
+            "Server storage is only available in self-hosted mode.",
+        )
+    if storage_target_id is not None:
+        await storage.get_active_target(session, org_id, storage_target_id)
+        return storage_mode or StorageMode.reactive.value
+    return None
+
+
 @router.post("/sources", status_code=201)
 async def create_source(body: NewSource, request: Request, who: Admin = Who):
-    async with app_state(request).db.write() as session:
+    state = app_state(request)
+    async with state.db.write() as session:
+        mode = await _validate_source_storage(
+            session,
+            state,
+            who.org_id,
+            store_on_server=body.store_on_server,
+            storage_target_id=body.storage_target_id,
+            storage_mode=body.storage_mode.value if body.storage_mode else None,
+        )
         row = Source(
             org_id=who.org_id,
             name=body.name.strip(),
             base_url=body.base_url,
             block_policy=body.block_policy.value,
+            store_on_server=body.store_on_server,
+            storage_target_id=body.storage_target_id,
+            storage_mode=mode,
+            storage_interval=body.storage_interval,
         )
         session.add(row)
         await session.flush()
         view = await _source_view(session, who.org_id, row)
-    app_state(request).hub.publish(who.org_id, "source", row.id)
+    state.hub.publish(who.org_id, "source", row.id)
     return view
 
 
@@ -372,13 +463,27 @@ async def get_source(source_id: UUID, request: Request, who: Admin = Who):
 
 @router.patch("/sources/{source_id}")
 async def change_source(source_id: UUID, body: SourceChange, request: Request, who: Admin = Who):
-    async with app_state(request).db.write() as session:
+    state = app_state(request)
+    async with state.db.write() as session:
         row = await get_owned(session, Source, who.org_id, source_id)
         changes = body.model_dump(exclude_none=True, mode="json")
         changes.pop("bundle_id", None)
         params = changes.pop("params", None)
+        if "storage_target_id" in body.model_fields_set and body.storage_target_id is None:
+            row.storage_target_id = None
+            row.storage_mode = None
+        if "storage_interval" in body.model_fields_set and body.storage_interval is None:
+            row.storage_interval = None
         for name, value in changes.items():
             setattr(row, name, value)
+        row.storage_mode = await _validate_source_storage(
+            session,
+            state,
+            who.org_id,
+            store_on_server=row.store_on_server,
+            storage_target_id=row.storage_target_id,
+            storage_mode=row.storage_mode,
+        )
         if body.bundle_id is not None:
             bundle = await get_owned(session, Bundle, who.org_id, body.bundle_id)
             _link_bundle(row, bundle, params if params is not None else _params(row))
@@ -388,8 +493,46 @@ async def change_source(source_id: UUID, body: SourceChange, request: Request, w
             ref = BundleRef.model_validate(row.instruction)
             row.instruction = ref.model_copy(update={"params": params}).model_dump(mode="json")
         view = await _source_view(session, who.org_id, row)
-    app_state(request).hub.publish(who.org_id, "source", row.id)
+    state.hub.publish(who.org_id, "source", row.id)
     return view
+
+
+@router.post("/sources/{source_id}/push-pages")
+async def push_source_pages(
+    source_id: UUID,
+    body: PushPagesInput,
+    request: Request,
+    who: Admin = Who,
+):
+    state = app_state(request)
+    async with state.db.write() as session:
+        source = await get_owned(session, Source, who.org_id, source_id)
+        if source.storage_target_id is None and not (
+            source.store_on_server and state.config.mode == config.SELF_HOSTED
+        ):
+            raise ApiError(
+                ErrorCode.conflict,
+                "Configure an S3 storage target or server storage on this source first.",
+            )
+        pages = list(
+            await session.scalars(
+                select(Page)
+                .join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id))
+                .where(Page.org_id == who.org_id, Job.source_id == source.id)
+            )
+        )
+        cmds = await storage.queue_push_for_pages(
+            session,
+            org_id=who.org_id,
+            pages=pages,
+            delete_after=body.delete_after,
+            user_id=who.user.id,
+            only_missing_destination=source,
+            mode=state.config.mode,
+        )
+    if cmds:
+        commands.push(state.hub, cmds)
+    return {"commands_queued": len(cmds)}
 
 
 @router.get("/bundles")
@@ -802,20 +945,374 @@ async def split_failed(job_id: UUID, body: Chosen, request: Request, who: Admin 
     return view
 
 
+@router.post("/jobs/{job_id}/push-pages")
+async def push_job_pages(
+    job_id: UUID,
+    body: PushPagesInput,
+    request: Request,
+    who: Admin = Who,
+):
+    state = app_state(request)
+    async with state.db.write() as session:
+        job = await get_owned(session, Job, who.org_id, job_id)
+        source = await get_owned(session, Source, who.org_id, job.source_id)
+        if source.storage_target_id is None and not (
+            source.store_on_server and state.config.mode == config.SELF_HOSTED
+        ):
+            raise ApiError(
+                ErrorCode.conflict,
+                "Configure an S3 storage target or server storage on this job's source first.",
+            )
+        pages = list(
+            await session.scalars(owned(Page, who.org_id).where(Page.job_id == job.id))
+        )
+        cmds = await storage.queue_push_for_pages(
+            session,
+            org_id=who.org_id,
+            pages=pages,
+            delete_after=body.delete_after,
+            user_id=who.user.id,
+            only_missing_destination=source,
+            mode=state.config.mode,
+        )
+    if cmds:
+        commands.push(state.hub, cmds)
+    return {"commands_queued": len(cmds)}
+
+
+# --- storage targets, exports and purges -------------------------------------
+
+
+@router.get("/storage-targets")
+async def list_storage_targets(
+    request: Request,
+    include_archived: bool = False,
+    who: Admin = Who,
+):
+    async with app_state(request).db.read() as session:
+        q = owned(StorageTarget, who.org_id)
+        if not include_archived:
+            q = q.where(StorageTarget.archived_at.is_(None))
+        rows = list(await session.scalars(q.order_by(StorageTarget.name, StorageTarget.id)))
+        return {"targets": [views.storage_target(r) for r in rows]}
+
+
+@router.post("/storage-targets", status_code=201)
+async def create_storage_target(
+    body: NewStorageTarget, request: Request, who: Admin = Who
+):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await storage.create_target(
+            session,
+            state,
+            org_id=who.org_id,
+            name=body.name,
+            endpoint_url=body.endpoint_url,
+            region=body.region,
+            bucket=body.bucket,
+            access_key_id=body.access_key_id,
+            secret_access_key=body.secret_access_key,
+            prefix=body.prefix,
+        )
+        await session.flush()
+        trail.record(
+            session,
+            who.org_id,
+            "storage_target_created",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="storage_target",
+            object_id=row.id,
+            bucket=row.bucket,
+        )
+        view = views.storage_target(row)
+    state.hub.publish(who.org_id, "storage_target", row.id)
+    return view
+
+
+@router.patch("/storage-targets/{target_id}")
+async def update_storage_target(
+    target_id: UUID,
+    body: StorageTargetChange,
+    request: Request,
+    who: Admin = Who,
+):
+    state = app_state(request)
+    async with state.db.write() as session:
+        target = await storage.get_active_target(session, who.org_id, target_id)
+        await storage.update_target(
+            session,
+            state,
+            target,
+            name=body.name,
+            endpoint_url=body.endpoint_url,
+            region=body.region,
+            bucket=body.bucket,
+            prefix=body.prefix,
+            access_key_id=body.access_key_id,
+            secret_access_key=body.secret_access_key,
+        )
+        view = views.storage_target(target)
+    state.hub.publish(who.org_id, "storage_target", target_id)
+    return view
+
+
+@router.post("/storage-targets/{target_id}/test")
+async def test_storage_target(target_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.read() as session:
+        target = await storage.get_active_target(session, who.org_id, target_id)
+        await storage.verify_target(session, state, target)
+    return {"ok": True}
+
+
+@router.post("/storage-targets/{target_id}/archive", status_code=204)
+async def archive_storage_target(target_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        target = await storage.get_active_target(session, who.org_id, target_id)
+        in_use = await session.scalar(
+            owned(Source, who.org_id)
+            .where(Source.storage_target_id == target_id, Source.archived_at.is_(None))
+            .limit(1)
+        )
+        if in_use is not None:
+            raise ApiError(
+                ErrorCode.conflict,
+                "An active source still uses this storage target.",
+            )
+        target.archived_at = utcnow()
+    state.hub.publish(who.org_id, "storage_target", target_id)
+    return Response(status_code=204)
+
+
+@router.get("/exports")
+async def list_exports(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = list(
+            await session.scalars(
+                owned(Export, who.org_id)
+                .order_by(Export.created_at.desc(), Export.id.desc())
+                .limit(100)
+            )
+        )
+        return {"exports": [views.export_row(r) for r in rows]}
+
+
+@router.post("/exports", status_code=201)
+async def create_export(body: NewExport, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await exports.create_export(
+            session,
+            state,
+            org_id=who.org_id,
+            user_id=who.user.id,
+            fmt=body.format,
+            job_id=body.job_id,
+            source_id=body.source_id,
+            storage_target_id=body.storage_target_id,
+        )
+        trail.record(
+            session,
+            who.org_id,
+            "export_created",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="export",
+            object_id=row.id,
+            format=row.format,
+            total_pages=row.total_pages,
+        )
+        view = views.export_row(row)
+    state.hub.publish(who.org_id, "export", row.id)
+    return view
+
+
+@router.get("/exports/{export_id}/download")
+async def download_export(export_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.read() as session:
+        row = await get_owned(session, Export, who.org_id, export_id)
+        data, media_type, filename = await exports.read_export_bytes(session, state, row)
+    return Response(
+        data,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+@router.get("/purges")
+async def list_purges(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = list(
+            await session.scalars(
+                owned(PurgeRequest, who.org_id)
+                .order_by(PurgeRequest.created_at.desc(), PurgeRequest.id.desc())
+                .limit(100)
+            )
+        )
+        return {"purges": [views.purge_row(r) for r in rows]}
+
+
+@router.post("/purges", status_code=201)
+async def create_purge(body: NewPurge, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        purge, cmds = await purges.create_purge(
+            session,
+            state,
+            org_id=who.org_id,
+            user_id=who.user.id,
+            scope=body.scope,
+            target_id=body.target_id,
+            include_offloaded=body.include_offloaded,
+            force=body.force,
+        )
+        trail.record(
+            session,
+            who.org_id,
+            "purge_requested",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="purge",
+            object_id=purge.id,
+            scope=purge.scope,
+            total_requested=purge.total_requested,
+        )
+        view = views.purge_row(purge)
+    if cmds:
+        commands.push(state.hub, cmds)
+    state.hub.publish(who.org_id, "purge", purge.id)
+    return view
+
+
 # --- pages, the trail and the live feed ---------------------------------------
+
+
+def _detect_media_type(page_id: UUID, raw_bytes: bytes) -> tuple[str, str]:
+    stripped = raw_bytes.lstrip()
+    if stripped.startswith((b"{", b"[")):
+        return "application/json; charset=utf-8", f"page-{page_id}.json"
+    if stripped.lower().startswith((b"<!doctype", b"<html")):
+        return "text/html; charset=utf-8", f"page-{page_id}.html"
+    return "application/octet-stream", f"page-{page_id}.bin"
 
 
 @router.get("/pages")
 async def list_pages(job_id: UUID, request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         await get_owned(session, Job, who.org_id, job_id)
-        rows = await session.scalars(
-            owned(Page, who.org_id)
-            .where(Page.job_id == job_id)
-            .order_by(Page.fetched_at.desc(), Page.id.desc())
-            .limit(500)
+        rows = list(
+            await session.scalars(
+                owned(Page, who.org_id)
+                .where(Page.job_id == job_id)
+                .order_by(Page.fetched_at.desc(), Page.id.desc())
+                .limit(500)
+            )
         )
-        return {"pages": [views.page(r) for r in rows]}
+        copies_by_page: dict[UUID, list[PageCopy]] = defaultdict(list)
+        if rows:
+            copy_rows = list(
+                await session.scalars(
+                    owned(PageCopy, who.org_id).where(PageCopy.page_id.in_([r.id for r in rows]))
+                )
+            )
+            for c in copy_rows:
+                copies_by_page[c.page_id].append(c)
+        return {"pages": [views.page(r, copies_by_page.get(r.id, [])) for r in rows]}
+
+
+@router.get("/pages/{page_id}/content")
+async def get_page_content(
+    page_id: UUID,
+    request: Request,
+    download: bool = False,
+    timeout_s: float = 30.0,
+    who: Admin = Who,
+):
+    """Fetch offloaded content from server/S3, or relay live from the Vahan."""
+    state = app_state(request)
+    timeout = max(0.5, min(timeout_s, 60.0))
+
+    async with state.db.read() as session:
+        page = await get_owned(session, Page, who.org_id, page_id)
+        offloaded = await storage.load_offloaded_bytes(session, state, page)
+        if offloaded is not None:
+            media_type, filename = _detect_media_type(page.id, offloaded)
+            headers = (
+                {"Content-Disposition": f'attachment; filename="{filename}"'} if download else {}
+            )
+            return Response(offloaded, media_type=media_type, headers=headers)
+
+        dev_copy = await session.scalar(
+            owned(PageCopy, who.org_id).where(
+                PageCopy.page_id == page.id,
+                PageCopy.location == "device",
+                PageCopy.deleted_at.is_(None),
+            )
+        )
+        if dev_copy is None or not page.client_uid:
+            raise ApiError(
+                ErrorCode.gone,
+                "Page content is no longer available on the device or in offloaded storage.",
+            )
+        device = await get_owned(session, Device, who.org_id, page.device_id)
+        if device.revoked_at is not None or not state.hub.is_connected(device.id):
+            raise ApiError(
+                ErrorCode.unavailable,
+                "Device holding this page is offline.",
+            )
+        client_uid = page.client_uid
+        device_id = device.id
+
+    req_id = new_id()
+    fut = state.hub.open_relay(req_id)
+    now = utcnow()
+    try:
+        async with state.db.write() as session:
+            req = RelayRequest(
+                id=req_id,
+                org_id=who.org_id,
+                device_id=device_id,
+                page_id=page_id,
+                kind="fetch",
+                status="pending",
+                created_by_user_id=who.user.id,
+                expires_at=now + timedelta(seconds=max(int(timeout) + 5, 30)),
+                created_at=now,
+            )
+            session.add(req)
+            cmd = commands.create(
+                session,
+                who.org_id,
+                device_id,
+                CommandType.fetch_page.value,
+                FetchPagePayload(
+                    request_id=req_id, page_id=page_id, client_uid=client_uid
+                ).model_dump(mode="json"),
+                user_id=who.user.id,
+            )
+        commands.push(state.hub, [cmd])
+        raw_bytes = await asyncio.wait_for(fut, timeout=timeout)
+    except asyncio.TimeoutError:
+        async with state.db.write() as session:
+            row = await session.get(RelayRequest, req_id)
+            if row is not None and row.status == "pending":
+                row.status = "expired"
+        raise ApiError(
+            ErrorCode.unavailable,
+            "Timed out waiting for the device to upload the requested page.",
+        ) from None
+    except TimeoutError as exc:
+        raise ApiError(ErrorCode.unavailable, str(exc)) from None
+    finally:
+        state.hub.drop_relay(req_id)
+
+    media_type, filename = _detect_media_type(page_id, raw_bytes)
+    headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if download else {}
+    return Response(raw_bytes, media_type=media_type, headers=headers)
 
 
 @router.get("/trail")

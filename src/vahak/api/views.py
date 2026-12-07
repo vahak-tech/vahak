@@ -7,12 +7,16 @@ from vahak.models import (
     Attempt,
     Device,
     Event,
+    Export,
     Job,
     JobTarget,
     Page,
+    PageCopy,
     PairingCode,
+    PurgeRequest,
     Source,
     SourceRateLimit,
+    StorageTarget,
 )
 from vahak.services import jobs, pairing
 
@@ -126,6 +130,10 @@ def source(row: Source, rules: list[SourceRateLimit]) -> dict:
             "base_url",
             "instruction",
             "block_policy",
+            "store_on_server",
+            "storage_target_id",
+            "storage_mode",
+            "storage_interval",
             "total_runs",
             "last_run_at",
             "last_run_status",
@@ -191,20 +199,99 @@ def attempt(row: Attempt, url: str, device_name: str) -> dict:
     }
 
 
-def page(row: Page) -> dict:
+def page_copy(row: PageCopy) -> dict:
     return pick(
         row,
         "id",
-        "job_id",
-        "attempt_id",
+        "location",
+        "status",
         "device_id",
-        "url",
-        "final_url",
-        "http_status",
-        "error",
-        "fetched_at",
-        "content_hash",
+        "storage_target_id",
+        "export_id",
+        "purge_request_id",
+        "object_key",
         "size_bytes",
+        "stored_at",
+        "downloaded_at",
+        "deleted_at",
+    )
+
+
+def page(row: Page, copies: list[PageCopy] | None = None) -> dict:
+    copy_list = list(copies or [])
+    return {
+        **pick(
+            row,
+            "id",
+            "job_id",
+            "attempt_id",
+            "device_id",
+            "client_uid",
+            "url",
+            "final_url",
+            "http_status",
+            "error",
+            "fetched_at",
+            "content_hash",
+            "size_bytes",
+        ),
+        "copies": [page_copy(c) for c in copy_list],
+        "locations": sorted(
+            {c.location for c in copy_list if c.deleted_at is None and c.status == "stored"}
+        ),
+    }
+
+
+def storage_target(row: StorageTarget) -> dict:
+    return pick(
+        row,
+        "id",
+        "name",
+        "kind",
+        "endpoint_url",
+        "region",
+        "bucket",
+        "prefix",
+        "access_key_preview",
+        "created_at",
+        "archived_at",
+    )
+
+
+def export_row(row: Export) -> dict:
+    return {
+        **pick(
+            row,
+            "id",
+            "job_id",
+            "source_id",
+            "storage_target_id",
+            "format",
+            "status",
+            "object_key",
+            "total_pages",
+            "size_bytes",
+            "error",
+            "completed_at",
+            "expires_at",
+            "created_at",
+        ),
+        "stored_locally": bool(row.local_path),
+    }
+
+
+def purge_row(row: PurgeRequest) -> dict:
+    return pick(
+        row,
+        "id",
+        "scope",
+        "target_id",
+        "status",
+        "include_offloaded",
+        "total_requested",
+        "deleted_count",
+        "completed_at",
+        "created_at",
     )
 
 

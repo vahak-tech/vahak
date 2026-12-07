@@ -48,6 +48,9 @@ export const EVENT_MEANING: Record<string, string> = {
   bundle_added: "A signed script was added.",
   job_created: "A job was created.",
   job_aborted: "A job was aborted.",
+  storage_target_created: "An S3 storage target was configured.",
+  export_created: "An export archive was built.",
+  purge_requested: "A purge request was issued for scraped copies.",
   login: "A pilot signed in.",
 };
 
@@ -57,6 +60,6 @@ export function eventGroup(action: string): EventGroup {
   if (WORTH_A_LOOK.has(action) && action !== "login_failed") return "needs_a_look";
   if (action === "login_failed") return "access";
   if (/^(device_|pairing_|token_)/.test(action)) return "devices";
-  if (/^(job_|bundle_|host_|attempt_)/.test(action)) return "jobs";
+  if (/^(job_|bundle_|host_|attempt_|export_|purge_|storage_)/.test(action)) return "jobs";
   return "access";
 }

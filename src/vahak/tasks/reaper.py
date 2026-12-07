@@ -16,12 +16,14 @@ from vahak.models import (
     Heartbeat,
     Job,
     JobTarget,
+    Page,
     PairingCode,
     RateLimitState,
+    RelayRequest,
     Source,
     SourceRateLimit,
 )
-from vahak.services import jobs, rate_limits, settings, source_state, trail
+from vahak.services import commands, jobs, rate_limits, settings, source_state, storage, trail
 from vahak.services.access import get_owned
 from vahak.services.urls import host_of
 
@@ -91,7 +93,7 @@ async def close_lost(session: AsyncSession, lost_after: timedelta, now: datetime
     return rows
 
 
-async def prune(session: AsyncSession, now: datetime) -> None:
+async def prune(session: AsyncSession, now: datetime) -> list[RelayRequest]:
     await session.execute(delete(Heartbeat).where(Heartbeat.at < now - HEARTBEAT_LIFE))
     expired = await session.scalars(
         select(DeviceCommand).where(
@@ -110,6 +112,21 @@ async def prune(session: AsyncSession, now: datetime) -> None:
                 (DeviceCommand.status == "acked")
                 & (DeviceCommand.acked_at < now - EXPIRED_COMMAND_LIFE)
             )
+        )
+    )
+    expired_relays = list(
+        await session.scalars(
+            select(RelayRequest).where(
+                RelayRequest.status == "pending", RelayRequest.expires_at <= now
+            )
+        )
+    )
+    for req in expired_relays:
+        req.status = "expired"
+    await session.execute(
+        delete(RelayRequest).where(
+            RelayRequest.status != "pending",
+            RelayRequest.created_at < now - EXPIRED_COMMAND_LIFE,
         )
     )
     await session.execute(delete(AdminSession).where(AdminSession.expires_at < now))
@@ -152,6 +169,60 @@ async def prune(session: AsyncSession, now: datetime) -> None:
             )
         )
         await session.delete(device)
+    return expired_relays
+
+
+async def _run_periodic_offloads(
+    session: AsyncSession, state, now: datetime
+) -> list[DeviceCommand]:
+    sources = list(
+        await session.scalars(
+            select(Source).where(
+                Source.archived_at.is_(None),
+                Source.storage_mode == "periodic",
+            )
+        )
+    )
+    queued: list[DeviceCommand] = []
+    for src in sources:
+        has_dest = src.storage_target_id is not None or (
+            src.store_on_server and state.config.mode == "self_hosted"
+        )
+        if not has_dest:
+            continue
+        interval = timedelta(seconds=max(src.storage_interval or 300, 1))
+        recent = await session.scalar(
+            select(RelayRequest.id)
+            .join(Page, (Page.org_id == RelayRequest.org_id) & (Page.id == RelayRequest.page_id))
+            .join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id))
+            .where(
+                Job.org_id == src.org_id,
+                Job.source_id == src.id,
+                RelayRequest.kind == "push",
+                RelayRequest.created_at > now - interval,
+            )
+            .limit(1)
+        )
+        if recent is not None:
+            continue
+        pages = list(
+            await session.scalars(
+                select(Page)
+                .join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id))
+                .where(Page.org_id == src.org_id, Job.source_id == src.id)
+            )
+        )
+        if pages:
+            queued.extend(
+                await storage.queue_push_for_pages(
+                    session,
+                    org_id=src.org_id,
+                    pages=pages,
+                    only_missing_destination=src,
+                    mode=state.config.mode,
+                )
+            )
+    return queued
 
 
 async def _affected_sources(session: AsyncSession, ended_hosts: set[str]) -> list[Source]:
@@ -176,6 +247,8 @@ async def _affected_sources(session: AsyncSession, ended_hosts: set[str]) -> lis
 async def run_once(state, now: datetime | None = None) -> list[Attempt]:
     now = now or utcnow()
     ended_hosts: set[str] = set()
+    expired_relays: list[RelayRequest] = []
+    push_cmds: list[DeviceCommand] = []
     async with state.db.write() as session:
         lost = await close_lost(session, timedelta(seconds=state.config.lost_after_s), now)
         held = await session.scalars(
@@ -194,7 +267,13 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
             row.backoff_until = None
             state.memory.backoffs.discard((row.name, row.egress_ip))
             ended_hosts.add(row.name)
-        await prune(session, now)
+        expired_relays = await prune(session, now)
+        push_cmds = await _run_periodic_offloads(session, state, now)
+
+    for req in expired_relays:
+        state.hub.fail_relay(req.id, TimeoutError("Relay request expired."))
+    if push_cmds:
+        commands.push(state.hub, push_cmds)
 
     # Tell Vahans and dashboards when a timed backoff has ended.
     if ended_hosts:

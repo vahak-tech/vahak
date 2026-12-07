@@ -44,6 +44,9 @@ class PageCopy(Base):
         tenant_key(),
         tenant_fk("page_id", "pages"),
         tenant_fk("device_id", "devices"),
+        tenant_fk("storage_target_id", "storage_targets"),
+        tenant_fk("export_id", "exports"),
+        tenant_fk("purge_request_id", "purge_requests"),
         one_of("location", ("device", "s3", "server")),
         one_of("status", ("pending", "stored", "failed")),
         Index(None, "org_id", "page_id"),
@@ -55,7 +58,6 @@ class PageCopy(Base):
     location: Mapped[str]
     status: Mapped[str]
     device_id: Mapped[UUID | None]
-    # These three gain foreign keys with their tables, after the deadline.
     storage_target_id: Mapped[UUID | None]
     export_id: Mapped[UUID | None]
     purge_request_id: Mapped[UUID | None]

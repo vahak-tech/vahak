@@ -28,12 +28,14 @@ import {
   errorText,
   fieldProblems,
   type Bundle,
+  type ExportRecord,
   type HostState,
   type Job,
   type Source,
+  type StorageTarget,
 } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
-import { useReadOnly } from "@/lib/session";
+import { useReadOnly, useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { hostOf, plural, words } from "@/lib/utils";
 
@@ -64,20 +66,22 @@ export function SourceDetail() {
   const { data, error, loading, reload } = useQuery(
     `source:${id}`,
     async () => {
-      const [source, bundles, jobs, hosts] = await Promise.all([
+      const [source, bundles, jobs, hosts, targets] = await Promise.all([
         api<Source>("GET", `/sources/${id}`),
         api<{ bundles: Bundle[] }>("GET", "/bundles"),
         api<{ jobs: Job[] }>("GET", "/jobs"),
         api<{ entries: HostState[] }>("GET", "/rate-state"),
+        api<{ targets: StorageTarget[] }>("GET", "/storage-targets"),
       ]);
       return {
         source,
         bundles: bundles.bundles,
         jobs: jobs.jobs.filter((j) => j.source_id === id),
         hosts: hosts.entries,
+        targets: targets.targets,
       };
     },
-    { on: (c) => (c.type === "source" && c.id === id) || c.type === "job" },
+    { on: (c) => (c.type === "source" && c.id === id) || c.type === "job" || c.type === "storage_target" },
   );
 
   const back = (
@@ -104,7 +108,7 @@ export function SourceDetail() {
     );
   }
 
-  const { source, bundles, jobs, hosts } = data;
+  const { source, bundles, jobs, hosts, targets } = data;
   const host = hostOf(source.base_url);
   const blocked = hosts.filter((h) => h.host === host || h.host.endsWith(`.${host}`) || host.endsWith(`.${h.host}`));
   const warnings = source.warnings.filter((w) => !dismissed.includes(`${w.rule_id}:${w.kind}`));
@@ -178,6 +182,7 @@ export function SourceDetail() {
       <ScriptSection source={source} bundles={bundles} onSaved={reload} />
       <RulesSection source={source} onChanged={reload} />
       <PolicySection source={source} onSaved={reload} />
+      <StorageSection source={source} targets={targets} onSaved={reload} />
       <StartJobSection source={source} />
 
       <Section title="Jobs for this source">
@@ -502,6 +507,183 @@ function PolicySection({ source, onSaved }: { source: Source; onSaved: () => voi
           >
             Save choice
           </WriteButton>
+        </div>
+      </div>
+    </Section>
+  );
+}
+
+const STORAGE_NONE = "__none__";
+const STORAGE_MODE_LABELS: Record<string, string> = {
+  reactive: "Reactive — Vahan pushes each page immediately",
+  periodic: "Periodic — Server asks Vahan on a schedule",
+  one_time: "One-time — Push only when requested",
+};
+
+function StorageSection({
+  source,
+  targets,
+  onSaved,
+}: {
+  source: Source;
+  targets: StorageTarget[];
+  onSaved: () => void;
+}) {
+  const { me } = useSession();
+  const selfHosted = me?.mode === "self_hosted";
+  const [targetId, setTargetId] = useState<string>(source.storage_target_id ?? STORAGE_NONE);
+  const [mode, setMode] = useState<string>(source.storage_mode ?? "reactive");
+  const [intervalSec, setIntervalSec] = useState<string>(String(source.storage_interval ?? 300));
+  const [storeOnServer, setStoreOnServer] = useState<boolean>(source.store_on_server);
+  const { busy, run } = useAction();
+
+  useEffect(() => {
+    setTargetId(source.storage_target_id ?? STORAGE_NONE);
+    setMode(source.storage_mode ?? "reactive");
+    setIntervalSec(String(source.storage_interval ?? 300));
+    setStoreOnServer(source.store_on_server);
+  }, [source.storage_target_id, source.storage_mode, source.storage_interval, source.store_on_server]);
+
+  const targetItems = useMemo(
+    () => ({
+      [STORAGE_NONE]: "None — keep on Vahan (Data Relay)",
+      ...Object.fromEntries(targets.map((t) => [t.id, `${t.name} (${t.bucket})`])),
+    }),
+    [targets],
+  );
+
+  const hasTarget = targetId !== STORAGE_NONE;
+  const parsedInterval = Number(intervalSec) || 300;
+  const dirty =
+    (hasTarget ? targetId : null) !== source.storage_target_id ||
+    (hasTarget ? mode : null) !== source.storage_mode ||
+    (hasTarget && mode === "periodic" ? parsedInterval : null) !== source.storage_interval ||
+    storeOnServer !== source.store_on_server;
+
+  const canOffload = Boolean(source.storage_target_id || (selfHosted && source.store_on_server));
+
+  return (
+    <Section
+      title="Page content & offload"
+      description="By default pages remain on the Vahan and are relayed on demand. Attach an S3 target (or server storage in self-hosted mode) to offload copies."
+    >
+      <div className="grid max-w-xl gap-4">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="src-storage-target">S3 storage target</Label>
+          <Select
+            items={targetItems}
+            value={targetId}
+            onValueChange={(v) => setTargetId((v as string) ?? STORAGE_NONE)}
+          >
+            <SelectTrigger id="src-storage-target">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value={STORAGE_NONE}>None — keep on Vahan (Data Relay)</SelectItem>
+              {targets.map((t) => (
+                <SelectItem key={t.id} value={t.id}>
+                  {t.name} ({t.bucket})
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          {targets.length === 0 && (
+            <p className="text-xs text-muted-foreground">
+              <Link to="/storage" className="underline underline-offset-4">
+                Configure an S3 target under Storage
+              </Link>{" "}
+              to enable S3 offload.
+            </p>
+          )}
+        </div>
+
+        {hasTarget && (
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="src-storage-mode">Offload mode</Label>
+              <Select items={STORAGE_MODE_LABELS} value={mode} onValueChange={(v) => setMode((v as string) ?? "reactive")}>
+                <SelectTrigger id="src-storage-mode">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="reactive">Reactive</SelectItem>
+                  <SelectItem value="periodic">Periodic</SelectItem>
+                  <SelectItem value="one_time">One-time</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+            {mode === "periodic" && (
+              <div className="flex flex-col gap-1.5">
+                <Label htmlFor="src-storage-interval">Interval (seconds)</Label>
+                <Input
+                  id="src-storage-interval"
+                  type="number"
+                  min={30}
+                  max={86400}
+                  value={intervalSec}
+                  onChange={(e) => setIntervalSec(e.target.value)}
+                />
+              </div>
+            )}
+          </div>
+        )}
+
+        {selfHosted && (
+          <label className="flex items-center gap-2 text-sm">
+            <Switch checked={storeOnServer} onCheckedChange={setStoreOnServer} />
+            Store compressed copies on this server
+          </label>
+        )}
+
+        <div className="flex flex-wrap gap-2">
+          <WriteButton
+            variant="outline"
+            disabled={busy || !dirty}
+            onClick={async () => {
+              await run(
+                () =>
+                  api("PATCH", `/sources/${source.id}`, {
+                    storage_target_id: hasTarget ? targetId : null,
+                    storage_mode: hasTarget ? mode : null,
+                    storage_interval: hasTarget && mode === "periodic" ? parsedInterval : null,
+                    store_on_server: storeOnServer,
+                  }),
+                "Storage settings saved.",
+              );
+              onSaved();
+            }}
+          >
+            Save storage
+          </WriteButton>
+          {canOffload && (
+            <>
+              <WriteButton
+                variant="outline"
+                disabled={busy}
+                onClick={async () => {
+                  const res = await run(
+                    () => api<{ commands_queued: number }>("POST", `/sources/${source.id}/push-pages`, { delete_after: false }),
+                    "Requested page push from connected devices.",
+                  );
+                  if (res && res.commands_queued === 0) toast.done("All device pages are already offloaded.");
+                }}
+              >
+                Push pending pages
+              </WriteButton>
+              <WriteButton
+                variant="outline"
+                disabled={busy}
+                onClick={async () => {
+                  await run(
+                    () => api<ExportRecord>("POST", "/exports", { source_id: source.id, format: "zip" }),
+                    "Source ZIP export created under Storage.",
+                  );
+                }}
+              >
+                Export ZIP
+              </WriteButton>
+            </>
+          )}
         </div>
       </div>
     </Section>

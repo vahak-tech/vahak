@@ -39,6 +39,10 @@ class Config:
     def bundles_dir(self) -> Path:
         return self.data_dir / "bundles"
 
+    @property
+    def exports_dir(self) -> Path:
+        return self.data_dir / "exports"
+
     @classmethod
     def from_env(cls) -> "Config":
         mode = os.environ.get("VAHAK_MODE", SELF_HOSTED)

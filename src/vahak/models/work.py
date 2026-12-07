@@ -32,6 +32,7 @@ class Source(Base):
     __tablename__ = "sources"
     __table_args__ = (
         tenant_key(),
+        tenant_fk("storage_target_id", "storage_targets"),
         one_of("block_policy", BlockPolicy),
         one_of("storage_mode", ("reactive", "periodic", "one_time")),
         Index(None, "org_id", "archived_at"),

@@ -13,6 +13,7 @@ import { Overview } from "@/routes/overview";
 import { Protected, Root } from "@/routes/root";
 import { SourceDetail } from "@/routes/source-detail";
 import { Sources } from "@/routes/sources";
+import { Storage } from "@/routes/storage";
 
 // The server answers any page address with this app (see Dashboard in vahak/app.py), so a
 // link to /jobs/<id> opens the right screen after a reload or when it is shared.
@@ -34,6 +35,7 @@ export const router = createBrowserRouter([
           { path: "jobs", Component: Jobs },
           { path: "jobs/:id", Component: JobDetail },
           { path: "hosts", Component: Hosts },
+          { path: "storage", Component: Storage },
           { path: "events", Component: Events },
           { path: "*", Component: NotFound },
         ],

@@ -7,8 +7,9 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vahak import config
 from vahak.api.errors import not_found
-from vahak.models import Attempt, Device, Job, JobTarget, Page, PageCopy
+from vahak.models import Attempt, Device, Job, JobTarget, Page, PageCopy, Source
 from vahak.services import jobs, rate_limits, trail
 from vahak.services.access import get_owned, owned
 from vahak.services.grants import count_usage
@@ -152,10 +153,22 @@ async def apply(
     attempt_id: UUID,
     body: AttemptResultRequest,
     now: datetime,
+    *,
+    mode: str = config.SELF_HOSTED,
 ) -> Outcome:
     attempt = await get_owned(session, Attempt, device.org_id, attempt_id)
     if attempt.device_id != device.id:
         raise not_found()
+
+    async def _wants_content(page_id: UUID | None, job_row: Job | None) -> bool:
+        if page_id is None or job_row is None:
+            return False
+        src = await session.get(Source, job_row.source_id)
+        if src is None:
+            return False
+        has_s3 = src.storage_target_id is not None and src.storage_mode == "reactive"
+        has_srv = bool(src.store_on_server and mode == config.SELF_HOSTED)
+        return has_s3 or has_srv
 
     if attempt.status == "lost":
         # Too late to change the attempt, but the work is kept.
@@ -164,7 +177,14 @@ async def apply(
             if body.page
             else await _page_of(session, device.org_id, attempt.id)
         )
-        return Outcome(AttemptResultResponse(page_id=page_id), attempt.job_id, lost=True)
+        lost_job = await get_owned(session, Job, device.org_id, attempt.job_id)
+        return Outcome(
+            AttemptResultResponse(
+                page_id=page_id, want_content=await _wants_content(page_id, lost_job)
+            ),
+            attempt.job_id,
+            lost=True,
+        )
     if attempt.status != "running":
         # A repeat gets the same answer and changes nothing.
         return Outcome(
@@ -277,7 +297,10 @@ async def apply(
         if child is not None and child.status in ("queued", "running"):
             follow_up_id, follow_up_nudge = child.id, True
     return Outcome(
-        AttemptResultResponse(page_id=page_id),
+        AttemptResultResponse(
+            page_id=page_id,
+            want_content=await _wants_content(page_id, job),
+        ),
         job.id,
         source_id=job.source_id if changed else None,
         follow_up_job_id=follow_up_id,

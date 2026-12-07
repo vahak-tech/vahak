@@ -106,11 +106,27 @@ export type Attempt = {
 
 export type JobDetail = Job & { targets: Target[]; attempts: Attempt[] };
 
+export type PageCopy = {
+  id: string;
+  location: "device" | "s3" | "server";
+  status: "pending" | "stored" | "failed";
+  device_id: string | null;
+  storage_target_id: string | null;
+  export_id: string | null;
+  purge_request_id: string | null;
+  object_key: string | null;
+  size_bytes: number | null;
+  stored_at: string | null;
+  downloaded_at: string | null;
+  deleted_at: string | null;
+};
+
 export type PageRecord = {
   id: string;
   job_id: string;
   attempt_id: string;
   device_id: string;
+  client_uid?: string;
   url: string;
   final_url: string | null;
   http_status: number | null;
@@ -118,6 +134,50 @@ export type PageRecord = {
   fetched_at: string;
   content_hash: string | null;
   size_bytes: number | null;
+  locations?: ("device" | "s3" | "server")[];
+  copies?: PageCopy[];
+};
+
+export type StorageTarget = {
+  id: string;
+  name: string;
+  kind: "s3";
+  endpoint_url: string | null;
+  region: string;
+  bucket: string;
+  prefix: string;
+  access_key_preview: string;
+  created_at: string;
+  archived_at: string | null;
+};
+
+export type ExportRecord = {
+  id: string;
+  job_id: string | null;
+  source_id: string | null;
+  storage_target_id: string | null;
+  format: "zip" | "jsonl";
+  status: "pending" | "ready" | "failed";
+  object_key: string | null;
+  stored_locally: boolean;
+  total_pages: number;
+  size_bytes: number | null;
+  error: string | null;
+  completed_at: string | null;
+  expires_at: string | null;
+  created_at: string;
+};
+
+export type PurgeRecord = {
+  id: string;
+  scope: "page" | "job" | "source" | "device";
+  target_id: string;
+  status: "pending" | "completed" | "partial" | "failed";
+  include_offloaded: boolean;
+  total_requested: number;
+  deleted_count: number;
+  completed_at: string | null;
+  created_at: string;
 };
 
 export type RateRule = {
@@ -140,6 +200,10 @@ export type Source = {
     params?: Record<string, unknown>;
   } | null;
   block_policy: string;
+  store_on_server: boolean;
+  storage_target_id: string | null;
+  storage_mode: "reactive" | "periodic" | "one_time" | null;
+  storage_interval: number | null;
   total_runs: number;
   last_run_at: string | null;
   last_run_status: string | null;
@@ -318,4 +382,40 @@ export async function uploadBundle(name: string, archive: File, signature: strin
     );
   }
   return data as Bundle;
+}
+
+/** Fetch raw page content or export archives through /api with ApiError handling. */
+export async function fetchBinary(path: string): Promise<{ blob: Blob; filename?: string; contentType: string }> {
+  let response: Response;
+  try {
+    response = await fetch(`/api${path}`, {
+      method: "GET",
+      credentials: "same-origin",
+      signal: AbortSignal.timeout(45_000),
+    });
+  } catch (problem) {
+    const slow = problem instanceof DOMException && problem.name === "TimeoutError";
+    throw new ApiError(
+      0,
+      slow ? "timeout" : "unreachable",
+      slow ? "Timed out waiting for page content." : "The server cannot be reached.",
+    );
+  }
+  if (!response.ok) {
+    const error = (await response.json().catch(() => null))?.error;
+    if (response.status === 401) onSignedOut();
+    throw new ApiError(
+      response.status,
+      error?.code ?? "unknown",
+      error?.message ?? `HTTP ${response.status}`,
+      error?.details ?? {},
+    );
+  }
+  const disp = response.headers.get("Content-Disposition") ?? "";
+  const match = /filename="?([^";]+)"?/i.exec(disp);
+  return {
+    blob: await response.blob(),
+    filename: match?.[1],
+    contentType: response.headers.get("Content-Type") ?? "application/octet-stream",
+  };
 }

@@ -1,6 +1,5 @@
-/** Hands the person a file made in the browser. Nothing is sent anywhere. */
-export function download(name: string, text: string, type: string) {
-  const url = URL.createObjectURL(new Blob([text], { type }));
+export function downloadBlob(name: string, blob: Blob) {
+  const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
   link.download = name;
@@ -8,6 +7,11 @@ export function download(name: string, text: string, type: string) {
   link.click();
   link.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Hands the person a file made in the browser. Nothing is sent anywhere. */
+export function download(name: string, text: string, type: string) {
+  downloadBlob(name, new Blob([text], { type }));
 }
 
 const cell = (value: unknown) => {

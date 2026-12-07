@@ -8,6 +8,7 @@ import {
   Monitor,
   Moon,
   Globe,
+  HardDrive,
   LogOut,
   PackageCheck,
   ScrollText,
@@ -72,6 +73,7 @@ const NAV: NavItem[] = [
   { to: "/bundles", label: "Bundles", icon: PackageCheck, key: "b" },
   { to: "/jobs", label: "Jobs", icon: ListChecks, key: "j", count: "jobs" },
   { to: "/hosts", label: "Hosts", icon: ShieldAlert, key: "h", count: "hosts" },
+  { to: "/storage", label: "Storage", icon: HardDrive, key: "t" },
   { to: "/events", label: "Events", icon: ScrollText, key: "e" },
 ];
 

@@ -12,6 +12,7 @@ import secrets
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 
 
@@ -27,6 +28,7 @@ class Keys:
             raise ValueError("the master key must be at least 32 bytes")
         self._pairing = _derive(master, "pairing-code")
         self._csrf = _derive(master, "csrf")
+        self._storage = AESGCM(_derive(master, "storage-secrets"))
 
     def pairing_code_hash(self, code: str) -> str:
         return hmac.new(self._pairing, code.encode(), hashlib.sha256).hexdigest()
@@ -34,6 +36,16 @@ class Keys:
     def csrf_token(self, session_token: str) -> str:
         """Bound to one session, so no extra column is needed."""
         return hmac.new(self._csrf, session_token.encode(), hashlib.sha256).hexdigest()
+
+    def encrypt_secret(self, plaintext: str) -> str:
+        nonce = secrets.token_bytes(12)
+        ciphertext = self._storage.encrypt(nonce, plaintext.encode("utf-8"), None)
+        return base64.urlsafe_b64encode(nonce + ciphertext).decode("ascii")
+
+    def decrypt_secret(self, token: str) -> str:
+        raw = base64.urlsafe_b64decode(token.encode("ascii"))
+        nonce, ciphertext = raw[:12], raw[12:]
+        return self._storage.decrypt(nonce, ciphertext, None).decode("utf-8")
 
 
 def sha256_hex(value: str) -> str:
