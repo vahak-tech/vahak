@@ -61,8 +61,11 @@ class Admin:
 
 
 async def signed_in(request: Request) -> Admin:
+    state = app_state(request)
     token = request.cookies.get(sessions.COOKIE)
-    found = await sessions.resolve(app_state(request).db, token) if token else None
+    if not token and state.config.allow_insecure_cookies:
+        token = request.cookies.get(sessions.PLAIN_COOKIE)
+    found = await sessions.resolve(state.db, token) if token else None
     if not found:
         raise ApiError(ErrorCode.unauthorized, "Sign in first.")
     return Admin(found[0], found[1], token)

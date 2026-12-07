@@ -78,12 +78,13 @@ async def login(body: LoginRequest, request: Request, response: Response):
     async with state.db.write() as session:
         token = sessions.create(session, usable, ip, request.headers.get("user-agent", ""))
         trail.record(session, usable.org_id, "login", actor_type="user", actor_id=usable.id, ip=ip)
+    cookie_name, secure = sessions.cookie_settings(state.config)
     response.set_cookie(
-        sessions.COOKIE,
+        cookie_name,
         token,
         max_age=int(sessions.ABSOLUTE.total_seconds()),
         path="/",
-        secure=True,
+        secure=secure,
         httponly=True,
         samesite="lax",
     )
@@ -97,8 +98,9 @@ async def logout(request: Request, who: Admin = Depends(deps.signed_in)):
     async with app_state(request).db.write() as session:
         row = await session.get(AdminSession, who.session.id)
         row.revoked_at = utcnow()
+    cookie_name, secure = sessions.cookie_settings(app_state(request).config)
     response = Response(status_code=204)
-    response.delete_cookie(sessions.COOKIE, path="/", secure=True, httponly=True, samesite="lax")
+    response.delete_cookie(cookie_name, path="/", secure=secure, httponly=True, samesite="lax")
     return response
 
 

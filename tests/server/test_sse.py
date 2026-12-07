@@ -299,4 +299,84 @@ async def test_the_dashboard_feed_ends_when_the_session_does(live_server):
             assert await next_event(events) is None
 
 
+async def test_acked_commands_prune_after_one_day_and_backoff_recovery_is_scoped(live_server):
+    app, base = live_server
+    state = app.state.vahak
+    async with Pilot(base) as pilot:
+        v1, d1 = await pair(pilot, base, "worker-a")
+        v2, d2 = await pair(pilot, base, "worker-b")
+
+        await pilot.post(f"/api/devices/{d1}/pause")
+        async with aconnect_sse(v1, "GET", "/v1/events") as s1:
+            e1 = s1.aiter_sse()
+            _, cmd = await next_event(e1, "command")
+            await v1.post(f"/v1/commands/{cmd['id']}/ack", json={"status": "completed"})
+        await pilot.post(f"/api/devices/{d1}/resume")
+        async with aconnect_sse(v1, "GET", "/v1/events") as s1:
+            e1 = s1.aiter_sse()
+            _, cmd2 = await next_event(e1, "command")
+            await v1.post(f"/v1/commands/{cmd2['id']}/ack", json={"status": "completed"})
+
+        # Old acked commands are cleaned up after EXPIRED_COMMAND_LIFE (1 day).
+        await reaper.run_once(state, utcnow() + timedelta(days=2))
+        async with state.db.read() as session:
+            assert list(await session.scalars(select(DeviceCommand))) == []
+
+        # Scoped backoff recovery: only source A receives recovery source_state, not source B.
+        src_a = (
+            await pilot.post("/api/sources", json={"name": "A", "base_url": "https://a.example"})
+        ).json()
+        src_b = (
+            await pilot.post("/api/sources", json={"name": "B", "base_url": "https://b.example"})
+        ).json()
+        await pilot.post(
+            "/api/jobs",
+            json={"source_id": src_a["id"], "urls": ["https://a.example/1", "https://a.example/2"]},
+        )
+        await pilot.post(
+            "/api/jobs",
+            json={"source_id": src_b["id"], "urls": ["https://b.example/1", "https://b.example/2"]},
+        )
+        for v in (v1, v2):
+            await v.post(
+                "/v1/heartbeat",
+                json={
+                    "at": utcnow().isoformat(),
+                    "cpu_percent": 1,
+                    "ram_percent": 1,
+                    "sandbox": {"status": "ok"},
+                },
+            )
+        async with aconnect_sse(v1, "GET", "/v1/events") as s1, aconnect_sse(
+            v2, "GET", "/v1/events"
+        ) as s2:
+            e1, e2 = s1.aiter_sse(), s2.aiter_sse()
+            await next_event(e1, "hello")
+            await next_event(e2, "hello")
+            g1 = (await v1.post("/v1/attempts/next", json={})).json()
+            g2 = (await v2.post("/v1/attempts/next", json={})).json()
+            assert g1["source"]["id"] != g2["source"]["id"]
+            await next_event(e1, "source_state")
+            await next_event(e2, "source_state")
+
+            failing = g1 if g1["source"]["id"] == src_a["id"] else g2
+            failing_events = e1 if failing is g1 else e2
+            other_events = e2 if failing is g1 else e1
+            failing_client = v1 if failing is g1 else v2
+
+            await failing_client.post(
+                f"/v1/attempts/{failing['attempt']['id']}/result",
+                json={"status": "failed", "http_status": 429, "retry_after_s": 30},
+            )
+            _, backing = await next_event(failing_events, "source_state")
+            assert backing["hosts"][0]["state"] == "backing_off"
+
+            state.memory.backoffs.clear()
+            await reaper.run_once(state, utcnow() + timedelta(seconds=31))
+            _, recovered = await next_event(failing_events, "source_state")
+            assert recovered["hosts"][0]["state"] == "healthy"
+            with pytest.raises(asyncio.TimeoutError):
+                await next_event(other_events, "source_state", timeout=0.3)
+
+
 pytestmark = pytest.mark.filterwarnings("error::RuntimeWarning")

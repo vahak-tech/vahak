@@ -10,9 +10,16 @@ from vahak.ids import utcnow
 from vahak.models import AdminSession, User
 
 COOKIE = "__Host-vahak_session"
+PLAIN_COOKIE = "vahak_session"
 IDLE = timedelta(hours=8)
 ABSOLUTE = timedelta(days=7)
 TOUCH_EVERY = timedelta(minutes=1)
+
+
+def cookie_settings(config) -> tuple[str, bool]:
+    if config.allow_insecure_cookies:
+        return PLAIN_COOKIE, False
+    return COOKIE, True
 
 
 def create(session, user: User, ip: str, user_agent: str) -> str:

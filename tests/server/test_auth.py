@@ -240,3 +240,37 @@ async def test_sign_ins_are_in_the_trail_and_nothing_secret_is_logged(app, state
     everything = caplog.text + str([e.detail for e in events])
     for secret in (PASSWORD, "Wrong-Password-1", cookie, csrf):
         assert secret not in everything
+
+
+async def test_plain_http_lan_public_url_enables_non_secure_session_cookie(config, monkeypatch):
+    from vahak.app import create_app
+    from vahak.config import Config
+
+    monkeypatch.setenv("VAHAK_DATA_DIR", str(config.data_dir))
+    monkeypatch.setenv("VAHAK_PUBLIC_URL", "http://192.168.1.50:8000")
+    lan_cfg = Config.from_env()
+    assert lan_cfg.allow_insecure_cookies is True
+
+    monkeypatch.setenv("VAHAK_PUBLIC_URL", "http://localhost:8000")
+    assert Config.from_env().allow_insecure_cookies is False
+
+    app = create_app(lan_cfg)
+    try:
+        async with client_for(app) as client:
+            res = await client.post(
+                "/api/auth/login",
+                headers={"Origin": "http://192.168.1.50:8000"},
+                json={"email": ADMIN_EMAIL, "password": PASSWORD},
+            )
+            assert res.status_code == 200, res.text
+            cookie = res.headers["set-cookie"]
+            assert cookie.startswith("vahak_session=")
+            assert "secure" not in cookie.lower()
+            assert sessions.PLAIN_COOKIE in client.cookies
+            client.headers.update(
+                {"Origin": "http://192.168.1.50:8000", "X-CSRF-Token": res.json()["csrf_token"]}
+            )
+            assert (await client.get("/api/me")).status_code == 200
+            assert (await client.post("/api/auth/logout")).status_code == 204
+    finally:
+        await app.state.vahak.db.dispose()
