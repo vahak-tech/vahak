@@ -80,7 +80,9 @@ def validate_endpoint_url(
                 raise EndpointBlockedError("Private storage endpoints are disabled.")
         elif resolve_dns:
             try:
-                infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme == "https" else 80))
+                infos = socket.getaddrinfo(
+                    host, parts.port or (443 if parts.scheme == "https" else 80)
+                )
             except socket.gaierror as exc:
                 raise EndpointBlockedError(f"Could not resolve storage host {host}: {exc}") from exc
             for _, _, _, _, sockaddr in infos:
@@ -215,13 +217,17 @@ async def _request(
         follow_redirects=False,
     ) as client:
         try:
-            response = await client.request(method, url, headers=headers, content=payload if payload else None)
+            response = await client.request(
+                method, url, headers=headers, content=payload if payload else None
+            )
         except httpx.HTTPError as exc:
             raise S3Error(f"S3 {method} failed: {exc}") from exc
     if response.status_code >= 400:
         detail = response.text.strip()[:200] if response.text else ""
         raise S3Error(
-            f"S3 {method} {response.status_code}: {detail}" if detail else f"S3 {method} {response.status_code}",
+            f"S3 {method} {response.status_code}: {detail}"
+            if detail
+            else f"S3 {method} {response.status_code}",
             status_code=response.status_code,
         )
     return response

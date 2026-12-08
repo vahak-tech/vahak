@@ -1,16 +1,15 @@
-"""Granting an attempt: one write transaction, which is where it is counted."""
+"""Granting an attempt: one write transaction that reserves a polite rate slot."""
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from uuid import UUID
 
-from sqlalchemy import func, select, update
-from sqlalchemy.dialects.sqlite import insert
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError
 from vahak.config import Config
-from vahak.models import Attempt, Bundle, Device, Job, JobTarget, Source, UsageCounter
+from vahak.models import Attempt, Bundle, Device, Job, JobTarget, Source
 from vahak.services import rate_limits
 from vahak.services.access import get_owned, owned
 from vahak.services.rate_limits import SLOT_LIFE, RateMemory
@@ -34,22 +33,6 @@ class Granted:
     grant: Grant
     org_id: UUID
     new_source_id: UUID | None = None  # set when the device moved to another source
-
-
-def period_of(moment: datetime) -> datetime:
-    return datetime(moment.year, moment.month, 1, tzinfo=timezone.utc)
-
-
-async def count_usage(session: AsyncSession, org_id: UUID, at: datetime, amount: int) -> None:
-    statement = insert(UsageCounter).values(
-        org_id=org_id, period_start=period_of(at), attempts=max(amount, 0)
-    )
-    await session.execute(
-        statement.on_conflict_do_update(
-            index_elements=["org_id", "period_start"],
-            set_={"attempts": UsageCounter.attempts + amount},
-        )
-    )
 
 
 def _sandbox_unavailable(device: Device) -> ApiError:
@@ -246,7 +229,9 @@ async def next_attempt(
             host = host_of(target.url)
             if host not in decisions:
                 rules = rate_limits.effective(
-                    rules_rows, host, await rate_limits.crawl_delay_ms(session, memory, host, egress, now)
+                    rules_rows,
+                    host,
+                    await rate_limits.crawl_delay_ms(session, memory, host, egress, now),
                 )
                 decisions[host] = await rate_limits.decide(session, rules, egress, now, in_flight)
                 if decisions[host].start_at is None:
@@ -298,7 +283,6 @@ async def _create(
     )
     session.add(attempt)
     await session.flush()
-    await count_usage(session, device.org_id, start_at, 1)
     await rate_limits.reserve(session, host, egress, start_at, now)
 
     old_source = None
@@ -318,12 +302,3 @@ async def _create(
         device.org_id,
         new_source_id=job.source_id if old_source != job.source_id else None,
     )
-
-
-async def usage(session: AsyncSession, org_id: UUID, at: datetime) -> int:
-    value = await session.scalar(
-        select(func.sum(UsageCounter.attempts)).where(
-            UsageCounter.org_id == org_id, UsageCounter.period_start == period_of(at)
-        )
-    )
-    return value or 0

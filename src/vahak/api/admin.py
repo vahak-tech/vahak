@@ -13,7 +13,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import select
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
-from vahak import config
 from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError, not_found
@@ -23,7 +22,6 @@ from vahak.models import (
     Attempt,
     Bundle,
     Device,
-    DeviceCommand,
     Event,
     Export,
     Job,
@@ -407,18 +405,11 @@ async def list_sources(request: Request, who: Admin = Who):
 
 async def _validate_source_storage(
     session,
-    state,
     org_id: UUID,
     *,
-    store_on_server: bool,
     storage_target_id: UUID | None,
     storage_mode: str | None,
 ) -> str | None:
-    if store_on_server and state.config.mode != config.SELF_HOSTED:
-        raise ApiError(
-            ErrorCode.invalid_request,
-            "Server storage is only available in self-hosted mode.",
-        )
     if storage_target_id is not None:
         await storage.get_active_target(session, org_id, storage_target_id)
         return storage_mode or StorageMode.reactive.value
@@ -431,9 +422,7 @@ async def create_source(body: NewSource, request: Request, who: Admin = Who):
     async with state.db.write() as session:
         mode = await _validate_source_storage(
             session,
-            state,
             who.org_id,
-            store_on_server=body.store_on_server,
             storage_target_id=body.storage_target_id,
             storage_mode=body.storage_mode.value if body.storage_mode else None,
         )
@@ -478,9 +467,7 @@ async def change_source(source_id: UUID, body: SourceChange, request: Request, w
             setattr(row, name, value)
         row.storage_mode = await _validate_source_storage(
             session,
-            state,
             who.org_id,
-            store_on_server=row.store_on_server,
             storage_target_id=row.storage_target_id,
             storage_mode=row.storage_mode,
         )
@@ -507,9 +494,7 @@ async def push_source_pages(
     state = app_state(request)
     async with state.db.write() as session:
         source = await get_owned(session, Source, who.org_id, source_id)
-        if source.storage_target_id is None and not (
-            source.store_on_server and state.config.mode == config.SELF_HOSTED
-        ):
+        if source.storage_target_id is None and not source.store_on_server:
             raise ApiError(
                 ErrorCode.conflict,
                 "Configure an S3 storage target or server storage on this source first.",
@@ -528,7 +513,6 @@ async def push_source_pages(
             delete_after=body.delete_after,
             user_id=who.user.id,
             only_missing_destination=source,
-            mode=state.config.mode,
         )
     if cmds:
         commands.push(state.hub, cmds)
@@ -711,8 +695,18 @@ async def rate_state(request: Request, who: Admin = Who):
         )
         entries = []
         mine: dict[str, set[str]] = {}
+        shared_ips: dict[str, bool] = {}
         for row in list(rows):
-            if state_of_app.config.mode == "managed":
+            if row.egress_ip not in shared_ips:
+                shared_ips[row.egress_ip] = (
+                    await session.scalar(
+                        select(Attempt.org_id)
+                        .where(Attempt.egress_ip == row.egress_ip, Attempt.org_id != who.org_id)
+                        .limit(1)
+                    )
+                    is not None
+                )
+            if shared_ips[row.egress_ip]:
                 if row.egress_ip not in mine:
                     mine[row.egress_ip] = await _org_hosts(session, who.org_id, row.egress_ip)
                 if row.name not in mine[row.egress_ip]:
@@ -738,7 +732,15 @@ async def unblock(body: Unblock, request: Request, who: Admin = Who):
         row = await rate_limits.entry(session, "host", body.host, body.egress_ip)
         if row is None:
             raise not_found()
-        if state.config.mode == "managed":
+        other_org_on_ip = (
+            await session.scalar(
+                select(Attempt.org_id)
+                .where(Attempt.egress_ip == body.egress_ip, Attempt.org_id != who.org_id)
+                .limit(1)
+            )
+            is not None
+        )
+        if other_org_on_ip:
             if body.host not in await _org_hosts(session, who.org_id, body.egress_ip):
                 raise not_found()
             if await _shared_with_another_org(session, who.org_id, body.host, body.egress_ip):
@@ -956,16 +958,12 @@ async def push_job_pages(
     async with state.db.write() as session:
         job = await get_owned(session, Job, who.org_id, job_id)
         source = await get_owned(session, Source, who.org_id, job.source_id)
-        if source.storage_target_id is None and not (
-            source.store_on_server and state.config.mode == config.SELF_HOSTED
-        ):
+        if source.storage_target_id is None and not source.store_on_server:
             raise ApiError(
                 ErrorCode.conflict,
                 "Configure an S3 storage target or server storage on this job's source first.",
             )
-        pages = list(
-            await session.scalars(owned(Page, who.org_id).where(Page.job_id == job.id))
-        )
+        pages = list(await session.scalars(owned(Page, who.org_id).where(Page.job_id == job.id)))
         cmds = await storage.queue_push_for_pages(
             session,
             org_id=who.org_id,
@@ -973,7 +971,6 @@ async def push_job_pages(
             delete_after=body.delete_after,
             user_id=who.user.id,
             only_missing_destination=source,
-            mode=state.config.mode,
         )
     if cmds:
         commands.push(state.hub, cmds)
@@ -998,9 +995,7 @@ async def list_storage_targets(
 
 
 @router.post("/storage-targets", status_code=201)
-async def create_storage_target(
-    body: NewStorageTarget, request: Request, who: Admin = Who
-):
+async def create_storage_target(body: NewStorageTarget, request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.write() as session:
         row = await storage.create_target(

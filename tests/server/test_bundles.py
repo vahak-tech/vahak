@@ -162,9 +162,9 @@ async def test_a_second_navigation_is_recorded_for_the_pilot(admin, added, make_
         sandbox={"refused_connections": 1, "refused_hosts": ["evil.example"]},
     )
     assert sent.status_code == 200
-    assert "unmetered_request" in await actions(state)
+    assert "ungranted_request" in await actions(state)
     trail = (await admin.get("/api/trail")).json()["events"]
-    event = next(e for e in trail if e["action"] == "unmetered_request")
+    event = next(e for e in trail if e["action"] == "ungranted_request")
     assert event["detail"]["refused_hosts"] == ["evil.example"]
 
 
@@ -178,14 +178,13 @@ async def test_an_unsafe_sandbox_voids_the_attempt_and_frees_the_endpoint(
         device = await session.scalar(select(Device))
     assert target.status == "pending" and device.sandbox_status == "unsafe"
     assert "sandbox_unsafe" in await actions(state)
-    # Not billed, and an unsafe device is given nothing more.
+    # An unsafe device is given nothing more.
     assert (await vahan.next()).json()["error"]["code"] == "sandbox_unavailable"
-    from sqlalchemy import func
-
-    from vahak.models import UsageCounter
+    from vahak.models import Attempt
 
     async with state.db.read() as session:
-        assert (await session.scalar(select(func.sum(UsageCounter.attempts)))) == 0
+        att = await session.scalar(select(Attempt))
+        assert att is not None and att.status == "aborted" and att.error == "sandbox_unsafe"
 
 
 async def test_a_rejected_bundle_is_recorded(admin, added, make_vahan, state):

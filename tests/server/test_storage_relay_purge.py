@@ -11,15 +11,14 @@ from datetime import timedelta
 from uuid import UUID
 
 import httpx
-import pytest
 from server_helpers import ADMIN_EMAIL, ORIGIN, PASSWORD, V1, client_for, identity, sign_in
 from sqlalchemy import func, select
 
 from vahak import setup
 from vahak.app import create_app
-from vahak.config import MANAGED, Config
+from vahak.config import Config
 from vahak.ids import utcnow
-from vahak.models import DeviceCommand, Org, Page, PageBody, PageCopy, RelayRequest, User
+from vahak.models import DeviceCommand, Org, PageBody, PageCopy, RelayRequest, User
 from vahak.services import settings
 from vahak.tasks import reaper
 
@@ -243,27 +242,27 @@ async def test_reactive_s3_offload_and_hash_verification(app, state, admin, make
     assert sorted(p_view["locations"]) == ["device", "s3"]
 
 
-async def test_store_on_server_self_hosted_and_managed_restriction(tmp_path):
-    # Managed mode refuses store_on_server=True.
-    m_cfg = Config(data_dir=tmp_path / "managed", mode=MANAGED, public_url=ORIGIN)
-    setup.migrate(m_cfg)
-    await setup.create_instance(m_cfg, ADMIN_EMAIL, PASSWORD)
-    m_app = create_app(m_cfg)
+async def test_store_on_server_enabled_on_sources(tmp_path):
+    cfg = Config(data_dir=tmp_path / "srv", public_url=ORIGIN)
+    setup.migrate(cfg)
+    await setup.create_instance(cfg, ADMIN_EMAIL, PASSWORD)
+    srv_app = create_app(cfg)
     try:
-        async with client_for(m_app, "198.51.100.1") as client:
+        async with client_for(srv_app, "198.51.100.1") as client:
             assert (await sign_in(client)).status_code == 200
             res = await client.post(
                 "/api/sources",
                 json={
-                    "name": "BadManaged",
+                    "name": "ServerStorage",
                     "base_url": "https://quotes.example.com",
                     "store_on_server": True,
                 },
             )
-            assert res.status_code == 400
+            assert res.status_code == 201
+            assert res.json()["store_on_server"] is True
     finally:
-        m_app.state.vahak.hub.close_all()
-        await m_app.state.vahak.db.dispose()
+        srv_app.state.vahak.hub.close_all()
+        await srv_app.state.vahak.db.dispose()
 
 
 async def test_self_hosted_server_storage_exports_and_purges(app, state, admin, make_vahan):
@@ -294,9 +293,7 @@ async def test_self_hosted_server_storage_exports_and_purges(app, state, admin, 
     assert no_exp.status_code == 409
 
     # Before offload, non-forced local purge is blocked for safety.
-    unsafe_purge = await admin.post(
-        "/api/purges", json={"scope": "job", "target_id": job_id}
-    )
+    unsafe_purge = await admin.post("/api/purges", json={"scope": "job", "target_id": job_id})
     assert unsafe_purge.status_code == 409
 
     up = await vahan.client.post(f"/v1/pages/{page_id}/content", content=raw)
@@ -334,9 +331,7 @@ async def test_self_hosted_server_storage_exports_and_purges(app, state, admin, 
 
     # Verify purge_pages command queued for device, then ack it.
     async with state.db.read() as session:
-        cmd = await session.scalar(
-            select(DeviceCommand).where(DeviceCommand.type == "purge_pages")
-        )
+        cmd = await session.scalar(select(DeviceCommand).where(DeviceCommand.type == "purge_pages"))
         assert cmd is not None
         assert cmd.payload["purge_request_id"] == purge_id
         assert cmd.payload["client_uids"] == ["srv-1"]
@@ -400,7 +395,12 @@ async def test_live_sse_data_relay_and_offline_handling(live_server):
 
             hb = await dev_client.post(
                 "/v1/heartbeat",
-                json={"at": utcnow().isoformat(), "cpu_percent": 2, "ram_percent": 30, "sandbox": {"status": "ok"}},
+                json={
+                    "at": utcnow().isoformat(),
+                    "cpu_percent": 2,
+                    "ram_percent": 30,
+                    "sandbox": {"status": "ok"},
+                },
             )
             assert hb.status_code == 200
 
@@ -408,10 +408,11 @@ async def test_live_sse_data_relay_and_offline_handling(live_server):
                 "/api/sources",
                 json={"name": "RelayOnly", "base_url": "https://quotes.example.com/r1"},
             )
-            job = await admin_client.post(
+            job_res = await admin_client.post(
                 "/api/jobs",
                 json={"source_id": src.json()["id"], "urls": ["https://quotes.example.com/r1"]},
             )
+            assert job_res.status_code == 201
             grant = await dev_client.post("/v1/attempts/next", json={})
             assert grant.status_code == 200
             g = grant.json()
@@ -471,7 +472,9 @@ async def test_live_sse_data_relay_and_offline_handling(live_server):
                 assert req is not None and req.status == "completed"
 
 
-async def test_periodic_and_one_time_push_and_local_purge_notice(app, state, admin, make_vahan, make_job):
+async def test_periodic_and_one_time_push_and_local_purge_notice(
+    app, state, admin, make_vahan, make_job
+):
     s3 = MockS3()
     state.s3_transport = s3.transport
 
@@ -568,14 +571,20 @@ async def test_storage_and_exports_are_tenant_isolated(app, state, admin, make_v
         org_b = Org(name="OrgB")
         session.add(org_b)
         await session.flush()
-        user_b = User(org_id=org_b.id, email="b@example.test", password_hash=hash_password(PASSWORD))
+        user_b = User(
+            org_id=org_b.id, email="b@example.test", password_hash=hash_password(PASSWORD)
+        )
         session.add(user_b)
 
     async with client_for(app, "198.51.100.2") as admin_b:
-        assert (await sign_in(admin_b, email="b@example.test", password=PASSWORD)).status_code == 200
+        assert (
+            await sign_in(admin_b, email="b@example.test", password=PASSWORD)
+        ).status_code == 200
         assert (await admin_b.get("/api/storage-targets")).json()["targets"] == []
         assert (await admin_b.post(f"/api/storage-targets/{tgt['id']}/test")).status_code == 404
-        assert (await admin_b.patch(f"/api/storage-targets/{tgt['id']}", json={"name": "Steal"})).status_code == 404
+        assert (
+            await admin_b.patch(f"/api/storage-targets/{tgt['id']}", json={"name": "Steal"})
+        ).status_code == 404
         assert (await admin_b.post(f"/api/storage-targets/{tgt['id']}/archive")).status_code == 404
         assert (await admin_b.get("/api/exports")).json()["exports"] == []
         assert (await admin_b.get("/api/purges")).json()["purges"] == []

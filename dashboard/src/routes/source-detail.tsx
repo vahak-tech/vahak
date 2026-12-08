@@ -35,7 +35,7 @@ import {
   type StorageTarget,
 } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
-import { useReadOnly, useSession } from "@/lib/session";
+import { useReadOnly } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { hostOf, plural, words } from "@/lib/utils";
 
@@ -529,8 +529,6 @@ function StorageSection({
   targets: StorageTarget[];
   onSaved: () => void;
 }) {
-  const { me } = useSession();
-  const selfHosted = me?.mode === "self_hosted";
   const [targetId, setTargetId] = useState<string>(source.storage_target_id ?? STORAGE_NONE);
   const [mode, setMode] = useState<string>(source.storage_mode ?? "reactive");
   const [intervalSec, setIntervalSec] = useState<string>(String(source.storage_interval ?? 300));
@@ -560,12 +558,12 @@ function StorageSection({
     (hasTarget && mode === "periodic" ? parsedInterval : null) !== source.storage_interval ||
     storeOnServer !== source.store_on_server;
 
-  const canOffload = Boolean(source.storage_target_id || (selfHosted && source.store_on_server));
+  const canOffload = Boolean(source.storage_target_id || source.store_on_server);
 
   return (
     <Section
       title="Page content & offload"
-      description="By default pages remain on the Vahan and are relayed on demand. Attach an S3 target (or server storage in self-hosted mode) to offload copies."
+      description="By default pages remain on the Vahan and are relayed on demand. Attach an S3 target or enable server storage to offload copies."
     >
       <div className="grid max-w-xl gap-4">
         <div className="flex flex-col gap-1.5">
@@ -628,12 +626,10 @@ function StorageSection({
           </div>
         )}
 
-        {selfHosted && (
-          <label className="flex items-center gap-2 text-sm">
-            <Switch checked={storeOnServer} onCheckedChange={setStoreOnServer} />
-            Store compressed copies on this server
-          </label>
-        )}
+        <label className="flex items-center gap-2 text-sm">
+          <Switch checked={storeOnServer} onCheckedChange={setStoreOnServer} />
+          Store compressed copies on this server
+        </label>
 
         <div className="flex flex-wrap gap-2">
           <WriteButton

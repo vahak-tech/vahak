@@ -56,7 +56,6 @@ class Admin:
 
     @property
     def org_id(self) -> UUID:
-        # In managed mode the org is the user's. Self-hosted has only one.
         return self.user.org_id
 
 

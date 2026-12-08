@@ -6,8 +6,7 @@ import pytest
 from sqlalchemy import func, select
 
 from vahak.ids import utcnow
-from vahak.models import Attempt, Device, Event, Page, PageCopy, RateLimitState, UsageCounter
-from vahak.services import grants
+from vahak.models import Attempt, Device, Event, Page, PageCopy, RateLimitState
 from vahak.services.psl import registrable_domain
 from vahak.tasks import reaper
 
@@ -31,18 +30,19 @@ def page(uid, url=SITE, **extra):
     }
 
 
-async def counted(state):
-    """(the usage counter, the attempt rows that should be billed)."""
+async def attempts_recorded(state):
+    """Attempt rows representing non-preflight execution attempts."""
+    from vahak_protocol.jobs import PREFLIGHT_ERRORS
+
     async with state.db.read() as session:
-        counter = await session.scalar(select(func.sum(UsageCounter.attempts))) or 0
-        rows = await session.scalar(
-            select(func.count())
-            .select_from(Attempt)
-            .where(
-                func.coalesce(Attempt.error, "").not_in(("blocked_by_robots", "blocked_by_owner"))
+        return (
+            await session.scalar(
+                select(func.count())
+                .select_from(Attempt)
+                .where(func.coalesce(Attempt.error, "").not_in(PREFLIGHT_ERRORS))
             )
+            or 0
         )
-    return counter, rows
 
 
 async def rewind(state, seconds=3600):
@@ -63,10 +63,10 @@ async def test_one_attempt_runs_and_is_counted_once(state, admin, make_vahan, ma
     assert grant["attempt"]["number"] == 1 and grant["instruction"]["entrypoint"] == "main.py"
     assert 0 <= grant["wait_ms"] <= 10 and 59_000 <= grant["valid_for_ms"] <= 60_010
 
-    # A lost response: the same attempt comes back and nothing more is counted.
+    # A lost response: the same attempt comes back with no duplicate row.
     again = (await vahan.next()).json()
     assert again["resumed"] is True and again["attempt"]["id"] == grant["attempt"]["id"]
-    assert await counted(state) == (1, 1)
+    assert await attempts_recorded(state) == 1
 
     body = {"status": "succeeded", "http_status": 200, "page": page("u1")}
     first = await vahan.result(grant["attempt"]["id"], **body)
@@ -78,7 +78,7 @@ async def test_one_attempt_runs_and_is_counted_once(state, admin, make_vahan, ma
     detail = (await admin.get(f"/api/jobs/{job['id']}")).json()
     assert detail["status"] == "completed" and detail["total_pages"] == 1
     assert [a["status"] for a in detail["attempts"]] == ["succeeded"]
-    assert await counted(state) == (1, 1)
+    assert await attempts_recorded(state) == 1
     async with state.db.read() as session:
         assert await session.scalar(select(func.count()).select_from(Page)) == 1
         assert (await session.scalar(select(PageCopy))).location == "device"
@@ -93,7 +93,7 @@ async def test_two_vahans_never_get_the_same_target(state, make_vahan, make_job)
     a, b = await make_vahan("a", "203.0.113.1"), await make_vahan("b", "203.0.113.2")
     first, second = (await a.next()).json(), (await b.next()).json()
     assert first["endpoint"] != second["endpoint"]
-    assert await counted(state) == (2, 2)
+    assert await attempts_recorded(state) == 2
 
 
 async def test_concurrent_requests_cannot_double_grant(state, make_vahan, make_job):
@@ -103,7 +103,7 @@ async def test_concurrent_requests_cannot_double_grant(state, make_vahan, make_j
     vahans = [await make_vahan(f"v{i}", f"203.0.113.{i + 1}") for i in range(6)]
     answers = await asyncio.gather(*(v.next() for v in vahans))
     assert sorted(a.status_code for a in answers) == [200] + [204] * 5
-    assert await counted(state) == (1, 1)
+    assert await attempts_recorded(state) == 1
 
 
 async def test_one_ip_is_spaced_by_the_rule(state, make_vahan, make_job):
@@ -161,7 +161,6 @@ async def test_domain_concurrency_is_shared_between_hosts(make_vahan, make_job):
 
 
 async def test_two_orgs_share_one_rate_entry(config, state, make_vahan, make_job):
-    from dataclasses import replace
 
     from server_helpers import PASSWORD, client_for, sign_in
 
@@ -180,7 +179,7 @@ async def test_two_orgs_share_one_rate_entry(config, state, make_vahan, make_job
         session.add(
             User(org_id=org.id, email="other@example.test", password_hash=hash_password(PASSWORD))
         )
-    other_app = create_app(replace(config, mode="managed"))
+    other_app = create_app(config)
     try:
         async with client_for(other_app, "198.51.100.9") as boss:
             await sign_in(boss, email="other@example.test")
@@ -287,15 +286,15 @@ async def test_crawl_delay_stretches_the_interval(make_vahan, make_job):
     assert 9000 < second["wait_ms"] <= 10_000
 
 
-async def test_robots_blocked_results_are_not_billed(state, admin, make_vahan, make_job):
+async def test_robots_blocked_results_are_aborted_without_page(state, admin, make_vahan, make_job):
     job = await make_job(urls(2), rules=[("host", "quotes.example.com", 0, 1)])
     vahan = await make_vahan()
     first = (await vahan.next()).json()
     await vahan.result(first["attempt"]["id"], status="blocked", error="blocked_by_robots")
-    assert await counted(state) == (0, 0)
+    assert await attempts_recorded(state) == 0
     second = (await vahan.next()).json()
     await vahan.result(second["attempt"]["id"], http_status=200)
-    assert await counted(state) == (1, 1)
+    assert await attempts_recorded(state) == 1
     detail = (await admin.get(f"/api/jobs/{job['id']}")).json()
     assert sorted(t["status"] for t in detail["targets"]) == ["blocked", "succeeded"]
     assert detail["status"] == "partially_completed"
@@ -379,12 +378,12 @@ async def test_rate_state_escalation_and_crawl_delay_survive_memory_reset(
     assert 8000 < g3["wait_ms"] <= 9000
 
 
-async def test_blocked_for_another_reason_is_a_billed_failure(state, make_vahan, make_job):
+async def test_blocked_for_another_reason_is_a_failed_attempt(state, make_vahan, make_job):
     await make_job(urls(1))
     vahan = await make_vahan()
     grant = (await vahan.next()).json()
     await vahan.result(grant["attempt"]["id"], status="blocked", error="something_else")
-    assert await counted(state) == (1, 1)
+    assert await attempts_recorded(state) == 1
 
 
 async def test_a_page_that_loads_with_an_error_status_fails_the_endpoint(
@@ -407,7 +406,7 @@ async def test_another_devices_attempt_is_not_found(make_vahan, make_job):
     assert (await b.result(grant["attempt"]["id"])).status_code == 404
 
 
-async def test_a_silent_vahan_loses_its_attempt_and_the_retry_is_billed(
+async def test_a_silent_vahan_loses_its_attempt_and_another_retries(
     state, admin, make_vahan, make_job
 ):
     job = await make_job(urls(1), rules=[("host", "quotes.example.com", 0, 1)])
@@ -420,7 +419,7 @@ async def test_a_silent_vahan_loses_its_attempt_and_the_retry_is_billed(
     retry = (await alive.next()).json()
     assert retry["attempt"]["number"] == 2
     assert retry["attempt"]["retry_of"] == first["attempt"]["id"]
-    assert await counted(state) == (2, 2)
+    assert await attempts_recorded(state) == 2
 
     # The late result is refused, but the work is kept.
     late = await dead.result(first["attempt"]["id"], http_status=200, page=page("late"))
@@ -578,11 +577,6 @@ def test_registrable_domains():
         assert registrable_domain(host) == expected, host
 
 
-def test_the_usage_period_is_the_calendar_month():
-    now = utcnow()
-    assert grants.period_of(now).day == 1 and grants.period_of(now).hour == 0
-
-
 async def test_future_wait_is_bounded_and_in_flight_drops_on_completion(
     state, admin, make_vahan, make_job
 ):
@@ -614,13 +608,12 @@ async def test_future_wait_is_bounded_and_in_flight_drops_on_completion(
 
 
 @pytest.mark.real_bundles
-async def test_needs_browser_jobs_skip_headless_workers(
-    config, state, admin, make_vahan
-):
+async def test_needs_browser_jobs_skip_headless_workers(config, state, admin, make_vahan):
     import base64
     from uuid import UUID
 
     from bundle_helpers import Pilot, bundle
+
     from vahak import signing
     from vahak_protocol.sandbox import BundleLimits, BundleManifest
 
@@ -630,9 +623,7 @@ async def test_needs_browser_jobs_skip_headless_workers(
     manifest = BundleManifest(
         entrypoint="main.py",
         python_version="3.12",
-        limits=BundleLimits(
-            memory_mb=256, cpus=1.0, pids=64, timeout_s=30, output_bytes=1_000_000
-        ),
+        limits=BundleLimits(memory_mb=256, cpus=1.0, pids=64, timeout_s=30, output_bytes=1_000_000),
         needs_browser=True,
     )
     data = bundle({"main.py": "def handle(ctx, e): pass\n"})

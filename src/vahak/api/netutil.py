@@ -42,11 +42,7 @@ def client_ip(request: Request, trusted_proxies: list[str]) -> str:
 
 
 def egress_key(ip: str) -> str:
-    """IPv4 as is, IPv6 by its /64.
-
-    A proxy_id sent by a Vahan is not used. No proxy can be assigned yet, so believing
-    one would let a device leave behind every wait and block on its address.
-    """
+    """IPv4 as is, IPv6 by its /64."""
     address = _parse(ip)
     if address is not None and address.version == 6:
         return str(ipaddress.ip_network(f"{address}/64", strict=False))

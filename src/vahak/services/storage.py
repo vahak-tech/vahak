@@ -11,10 +11,19 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vahak import config
 from vahak.api.errors import ApiError, not_found
 from vahak.ids import new_id, utcnow
-from vahak.models import Device, DeviceCommand, Job, Page, PageBody, PageCopy, RelayRequest, Source, StorageTarget
+from vahak.models import (
+    Device,
+    DeviceCommand,
+    Job,
+    Page,
+    PageBody,
+    PageCopy,
+    RelayRequest,
+    Source,
+    StorageTarget,
+)
 from vahak.services import commands, s3, settings
 from vahak.services.access import get_owned, owned
 from vahak.services.s3 import EndpointBlockedError, S3Credentials, S3Error
@@ -78,7 +87,13 @@ async def create_target(
     clean_region = region.strip()
     clean_bucket = bucket.strip()
     clean_ak = access_key_id.strip()
-    if not clean_name or not clean_region or not clean_bucket or not clean_ak or not secret_access_key:
+    if (
+        not clean_name
+        or not clean_region
+        or not clean_bucket
+        or not clean_ak
+        or not secret_access_key
+    ):
         raise ApiError(ErrorCode.invalid_request, "Storage target fields cannot be empty.")
 
     row = StorageTarget(
@@ -153,9 +168,7 @@ async def verify_target(session: AsyncSession, state: AppState, target: StorageT
         raise ApiError(ErrorCode.storage_unavailable, str(exc)) from exc
 
 
-async def get_active_target(
-    session: AsyncSession, org_id: UUID, target_id: UUID
-) -> StorageTarget:
+async def get_active_target(session: AsyncSession, org_id: UUID, target_id: UUID) -> StorageTarget:
     row = await get_owned(session, StorageTarget, org_id, target_id)
     if row is None or row.archived_at is not None:
         raise not_found()
@@ -255,7 +268,7 @@ async def offload_page_bytes(
                     s3_copy.stored_at = now
             stored_locations.append("s3")
 
-    if source.store_on_server and state.config.mode == config.SELF_HOSTED:
+    if source.store_on_server:
         body = await session.scalar(
             select(PageBody).where(PageBody.org_id == page.org_id, PageBody.page_id == page.id)
         )
@@ -296,9 +309,7 @@ async def offload_page_bytes(
     return stored_locations
 
 
-async def load_offloaded_bytes(
-    session: AsyncSession, state: AppState, page: Page
-) -> bytes | None:
+async def load_offloaded_bytes(session: AsyncSession, state: AppState, page: Page) -> bytes | None:
     """Return decompressed bytes from server PageBody or S3 if an offloaded copy exists."""
     copies = list(
         await session.scalars(
@@ -346,7 +357,6 @@ async def queue_push_for_pages(
     delete_after: bool = False,
     user_id: UUID | None = None,
     only_missing_destination: Source | None = None,
-    mode: str = config.SELF_HOSTED,
 ) -> list[DeviceCommand]:
     """Queue push_pages commands grouped by device for pages still living on devices."""
     if not pages:
@@ -366,11 +376,7 @@ async def queue_push_for_pages(
         locs_by_page[c.page_id].add(c.location)
 
     need_s3 = bool(only_missing_destination and only_missing_destination.storage_target_id)
-    need_srv = bool(
-        only_missing_destination
-        and only_missing_destination.store_on_server
-        and mode == config.SELF_HOSTED
-    )
+    need_srv = bool(only_missing_destination and only_missing_destination.store_on_server)
 
     by_device: dict[UUID, list[Page]] = defaultdict(list)
     for p in pages:

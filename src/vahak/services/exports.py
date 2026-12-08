@@ -13,7 +13,6 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vahak import config
 from vahak.api.errors import ApiError, not_found
 from vahak.ids import new_id, utcnow
 from vahak.models import Export, Job, Page, PageCopy, Source, StorageTarget
@@ -109,9 +108,7 @@ async def create_export(
         source = await get_owned(session, Source, org_id, job.source_id)
         pages = list(
             await session.scalars(
-                owned(Page, org_id)
-                .where(Page.job_id == job.id)
-                .order_by(Page.fetched_at, Page.id)
+                owned(Page, org_id).where(Page.job_id == job.id).order_by(Page.fetched_at, Page.id)
             )
         )
     else:
@@ -131,11 +128,6 @@ async def create_export(
     resolved_target_id = storage_target_id or (source.storage_target_id if source else None)
     if resolved_target_id is not None:
         target = await storage.get_active_target(session, org_id, resolved_target_id)
-    elif state.config.mode == config.MANAGED:
-        raise ApiError(
-            ErrorCode.invalid_request,
-            "An S3 storage target is required to store exports in managed mode.",
-        )
 
     loaded: list[tuple[Page, bytes]] = []
     for page in pages:

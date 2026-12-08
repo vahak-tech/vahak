@@ -109,7 +109,7 @@ export function Storage() {
                     )
                   }
                 >
-                  Without a storage target, scraped pages remain in the Vahan's local buffer and are streamed via Data Relay when viewed.
+                  Without a storage target, collected pages remain in the Vahan's local buffer and are streamed via Data Relay when viewed.
                 </EmptyState>
               ) : (
                 <Table>
@@ -385,7 +385,7 @@ function NewTargetDialog({
           </div>
           <div className="grid gap-1.5">
             <Label htmlFor="tgt-prefix">Key prefix (optional)</Label>
-            <Input id="tgt-prefix" value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="vahak/scrapes" />
+            <Input id="tgt-prefix" value={prefix} onChange={(e) => setPrefix(e.target.value)} placeholder="vahak/pages" />
           </div>
           <div className="grid gap-1.5">
             <Label htmlFor="tgt-ak">Access key ID</Label>

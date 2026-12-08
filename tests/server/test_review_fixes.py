@@ -5,7 +5,7 @@ from datetime import timedelta
 
 from server_helpers import ADMIN_EMAIL, ORIGIN, PASSWORD, V1, client_for, identity, sign_in
 from sqlalchemy import select
-from test_grants import SITE, counted, page, rewind, urls
+from test_grants import SITE, attempts_recorded, page, rewind, urls
 from test_org_isolation import MARK, pair, populate, two_orgs  # noqa: F401  (fixture)
 
 from vahak.ids import utcnow
@@ -13,15 +13,6 @@ from vahak.models import Attempt, Device, RateLimitState
 from vahak.tasks import reaper
 
 OTHER = "https://other.example.net"
-
-
-async def test_a_vahan_cannot_escape_a_block_by_naming_a_proxy(make_vahan, make_job):
-    await make_job(urls(3))
-    vahan = await make_vahan()
-    grant = (await vahan.next()).json()
-    await vahan.result(grant["attempt"]["id"], status="failed", signal="blocked")
-    for invented in ("a", "b", "c"):
-        assert (await vahan.next(proxy_id=invented)).status_code == 204
 
 
 async def test_parallel_password_guesses_cannot_pass_the_limit(app):
@@ -117,7 +108,7 @@ async def test_an_unreadable_robots_file_pauses_the_host_and_keeps_the_endpoints
     assert (await vahan.next()).status_code == 204  # the whole host waits
     detail = (await admin.get(f"/api/jobs/{job['id']}")).json()
     assert [t["status"] for t in detail["targets"]] == ["pending"] * 5
-    assert (await counted(state))[0] == 0  # nothing was requested, so nothing is billed
+    assert await attempts_recorded(state) == 0  # preflight block keeps endpoints pending
     async with state.db.read() as session:
         row = await session.scalar(select(RateLimitState).where(RateLimitState.scope == "host"))
     assert timedelta(seconds=290) < row.backoff_until - utcnow() <= timedelta(seconds=300)

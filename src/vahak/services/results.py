@@ -7,12 +7,10 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vahak import config
 from vahak.api.errors import not_found
 from vahak.models import Attempt, Device, Job, JobTarget, Page, PageCopy, Source
 from vahak.services import jobs, rate_limits, trail
 from vahak.services.access import get_owned, owned
-from vahak.services.grants import count_usage
 from vahak.services.rate_limits import RateMemory
 from vahak.services.urls import host_of
 from vahak_protocol.jobs import (
@@ -20,7 +18,7 @@ from vahak_protocol.jobs import (
     ERROR_EXTRA_NAVIGATION,
     ERROR_ROBOTS_UNAVAILABLE,
     ERROR_SANDBOX_UNSAFE,
-    VOIDING_ERRORS,
+    PREFLIGHT_ERRORS,
     AttemptResultRequest,
     AttemptResultResponse,
     ResultStatus,
@@ -122,7 +120,7 @@ def _record_script_events(session, device, job, target, body) -> None:
     refused = body.sandbox.refused_connections if body.sandbox else 0
     if body.error == ERROR_EXTRA_NAVIGATION or refused:
         action, detail = (
-            "unmetered_request",
+            "ungranted_request",
             {
                 "extra_navigation": body.error == ERROR_EXTRA_NAVIGATION,
                 "refused_connections": refused,
@@ -153,8 +151,6 @@ async def apply(
     attempt_id: UUID,
     body: AttemptResultRequest,
     now: datetime,
-    *,
-    mode: str = config.SELF_HOSTED,
 ) -> Outcome:
     attempt = await get_owned(session, Attempt, device.org_id, attempt_id)
     if attempt.device_id != device.id:
@@ -167,8 +163,7 @@ async def apply(
         if src is None:
             return False
         has_s3 = src.storage_target_id is not None and src.storage_mode == "reactive"
-        has_srv = bool(src.store_on_server and mode == config.SELF_HOSTED)
-        return has_s3 or has_srv
+        return has_s3 or bool(src.store_on_server)
 
     if attempt.status == "lost":
         # Too late to change the attempt, but the work is kept.
@@ -197,8 +192,8 @@ async def apply(
     hosts = _hosts(target.url, body.final_url, body.page)
     host = hosts[0]
     egress = attempt.egress_ip
-    voided = body.status == ResultStatus.blocked and body.error in VOIDING_ERRORS
-    # "blocked" for any other reason made a request, so it is a failed, billed attempt.
+    voided = body.status == ResultStatus.blocked and body.error in PREFLIGHT_ERRORS
+    # "blocked" for any other reason made a request, so treat as a failed attempt.
     status = (
         "aborted"
         if voided
@@ -217,8 +212,7 @@ async def apply(
 
     changed = False
     if voided:
-        # No request was made, so it is not billed.
-        await count_usage(session, device.org_id, attempt.started_at, -1)
+        # Preflight block: no target request was made.
         target.status = "blocked"
         if body.error == ERROR_SANDBOX_UNSAFE:
             # The device's lock failed its own test. Another device may take the endpoint.

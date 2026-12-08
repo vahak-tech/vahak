@@ -1,6 +1,6 @@
 # Vahak (The Carrier)
 
-Vahak is a lightweight, **polite-by-design** web scraping coordinator. The server (`vahak`) hands out one page at a time to small worker nodes (`vahan`) running on ordinary computers inside locked Podman containers.
+Vahak is a lightweight, **polite-by-design** fleet control plane for web data pipelines. The server (`vahak`) hands out one page at a time to small worker nodes (`vahan`) running on your machines inside locked Podman containers.
 
 Vahak honours `robots.txt`, shares rate limits per domain/host and egress IP, and keeps fetched page contents on the Vahan that fetched them.
 

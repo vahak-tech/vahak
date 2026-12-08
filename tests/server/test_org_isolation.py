@@ -1,7 +1,6 @@
-"""Two organisations on one managed-mode server: neither can see or touch the other."""
+"""Two organisations/workspaces on one server: neither can see or touch the other."""
 
 import json
-from dataclasses import replace
 
 import pytest
 from server_helpers import PASSWORD, V1, FakeVahan, client_for, identity, sign_in
@@ -24,7 +23,7 @@ async def pair(app, boss, name, ip):
 
 @pytest.fixture
 async def two_orgs(config):
-    app = create_app(replace(config, mode="managed"))
+    app = create_app(config)
     state = app.state.vahak
     async with state.db.write() as session:
         for letter in ("a", "b"):
@@ -203,7 +202,8 @@ async def test_the_other_orgs_lists_show_nothing(two_orgs):
         json={"host": f"{MARK}.example.com", "egress_ip": "203.0.113.1"},
     )
     assert unblock.status_code == 404
-    # The owner request was filed with no org in managed mode, which has no request address yet.
+    # Neither workspace sees another workspace's owner pairing requests.
+    assert json.loads((await b.get("/api/pairing-requests")).text) == {"requests": []}
     assert json.loads((await a.get("/api/pairing-requests")).text) == {"requests": []}
     await vahan.client.aclose()
 

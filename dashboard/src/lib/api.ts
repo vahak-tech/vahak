@@ -5,7 +5,6 @@ export type Me = {
   user: { email: string; name: string | null; read_only: boolean };
   org: { id: string; name: string };
   csrf_token: string;
-  mode: string;
   pilot_key_fingerprint: string | null;
 };
 

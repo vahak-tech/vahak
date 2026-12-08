@@ -5,14 +5,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-SELF_HOSTED = "self_hosted"
-MANAGED = "managed"
-
 
 @dataclass(frozen=True)
 class Config:
     data_dir: Path
-    mode: str = SELF_HOSTED
     # The address browsers use, for the Origin check. Unset: the Host header is used.
     public_url: str | None = None
     heartbeat_interval_s: int = 15
@@ -45,9 +41,6 @@ class Config:
 
     @classmethod
     def from_env(cls) -> "Config":
-        mode = os.environ.get("VAHAK_MODE", SELF_HOSTED)
-        if mode not in (SELF_HOSTED, MANAGED):
-            raise ValueError(f"VAHAK_MODE must be {SELF_HOSTED} or {MANAGED}")
         public_url = os.environ.get("VAHAK_PUBLIC_URL") or None
         raw_insecure = os.environ.get("VAHAK_ALLOW_INSECURE_COOKIES", "").strip().lower()
         insecure = raw_insecure in ("1", "true", "yes")
@@ -57,7 +50,6 @@ class Config:
                 insecure = True
         return cls(
             data_dir=Path(os.environ.get("VAHAK_DATA_DIR", "vahak-data")).resolve(),
-            mode=mode,
             public_url=public_url,
             allow_insecure_cookies=insecure,
         )

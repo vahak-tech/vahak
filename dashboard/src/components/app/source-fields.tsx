@@ -2,10 +2,8 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 
 export const POLICIES: { value: string; label: string; text: string }[] = [
-  { value: "auto", label: "Automatic", text: "Try a swap first, then another source, then wait." },
-  { value: "swap", label: "Swap devices", text: "Trade jobs with a device on a different network." },
-  { value: "other_source", label: "Another source", text: "Give the blocked device a job from another source." },
-  { value: "queue", label: "Back to the queue", text: "Send the job back to the queue and let any device take it." },
+  { value: "auto", label: "Automatic", text: "Pause on that egress IP until the block clears or is lifted." },
+  { value: "queue", label: "Back to the queue", text: "Return the URL to the queue so another healthy device can take it." },
   { value: "pause", label: "Pause", text: "Stop until the block is lifted." },
 ];
 
@@ -42,10 +40,7 @@ export function BlockPolicyField({
           ))}
         </SelectContent>
       </Select>
-      <p className="text-xs text-muted-foreground">
-        {current?.text} Swapping and the other-source fallback are not built in this release, so a
-        blocked device waits until the block is lifted.
-      </p>
+      <p className="text-xs text-muted-foreground">{current?.text ?? "Wait until the block clears or is lifted."}</p>
     </div>
   );
 }

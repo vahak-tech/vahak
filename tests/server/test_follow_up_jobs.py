@@ -79,7 +79,9 @@ async def test_explicit_follow_up_job_honours_start_mode(admin, make_job, make_v
     assert {t["url"] for t in after["targets"]} == {SITE + "/child1", SITE + "/child2"}
 
 
-async def test_patch_approves_auto_created_follow_up_and_post_adopts_it(admin, make_job, make_vahan):
+async def test_patch_approves_auto_created_follow_up_and_post_adopts_it(
+    admin, make_job, make_vahan
+):
     p1 = await make_job([SITE + "/a"])
     vahan = await make_vahan()
     g1 = (await vahan.next()).json()

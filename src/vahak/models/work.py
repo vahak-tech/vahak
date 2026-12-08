@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import JSON, ForeignKey, Index, String, UniqueConstraint, text
+from sqlalchemy import JSON, Index, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from vahak.ids import utcnow
@@ -200,7 +200,7 @@ class Attempt(Base):
     retry_of: Mapped[UUID | None]
     status: Mapped[str] = mapped_column(default=AttemptStatus.running.value)
     http_status: Mapped[int | None]
-    # The rate-limit key: an IP, an IPv6 /64, or "proxy:<id>".
+    # The rate-limit key: an IP or an IPv6 /64.
     egress_ip: Mapped[str]
     # When the request may start. The slot is released 60 seconds after this.
     started_at: Mapped[datetime]
@@ -227,11 +227,3 @@ class RateLimitState(Base):
     refusal_count: Mapped[int] = mapped_column(default=0)
     crawl_delay_ms: Mapped[int] = mapped_column(default=0)
     crawl_delay_until: Mapped[datetime | None]
-
-
-class UsageCounter(Base):
-    __tablename__ = "usage_counters"
-
-    org_id: Mapped[UUID] = mapped_column(ForeignKey("orgs.id"), primary_key=True)
-    period_start: Mapped[datetime] = mapped_column(primary_key=True)
-    attempts: Mapped[int] = mapped_column(default=0)

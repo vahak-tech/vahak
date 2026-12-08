@@ -746,7 +746,7 @@ function Pages({ jobId }: { jobId: string }) {
       <Confirm
         open={purging}
         onOpenChange={setPurging}
-        title="Purge scraped copies for this job?"
+        title="Purge collected copies for this job?"
         confirm="Purge copies"
         destructive
         onConfirm={async () => {

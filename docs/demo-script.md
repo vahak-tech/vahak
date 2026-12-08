@@ -17,5 +17,4 @@ for a friendly site such as quotes.toscrape.com.
 6. **The box (60 s).** `uv run pytest ../vahan/tests/test_sandbox.py -k hostile`: a script
    that tries the internet, the cloud metadata address, the LAN, and rewriting the firewall; all
    blocked. Events: anything a script tried beyond its one navigation is listed there.
-7. **Close (15 s).** What is not built: job swapping, browser rendering, proxy pools, and macOS or
-   Windows testing.
+7. **Close (15 s).** Vahak runs headless browser renders via `ctx.render()` on Linux, macOS, and Windows nodes, and pairs S3 offload / on-demand Data Relay without ever pooling or rotating proxies.

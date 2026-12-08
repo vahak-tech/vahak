@@ -8,14 +8,14 @@ import typer
 
 from vahak import setup, signing
 from vahak.auth.passwords import RULE
-from vahak.config import SELF_HOSTED, Config
+from vahak.config import Config
 from vahak.db import Database
 from vahak.services import settings
 
 app = typer.Typer(
     no_args_is_help=True,
     add_completion=False,
-    help="Vahak: a polite-by-design scraping coordinator.",
+    help="Vahak: lightweight fleet control for web data pipelines.",
 )
 admin_app = typer.Typer(no_args_is_help=True, help="Manage dashboard accounts.")
 app.add_typer(admin_app, name="admin")
@@ -45,7 +45,7 @@ def migrate(
     config = Config.from_env()
     setup.migrate(config)
     typer.echo(f"Database is up to date: {config.database_path}")
-    if config.mode != SELF_HOSTED or setup.run(setup.has_org(config)):
+    if setup.run(setup.has_org(config)):
         return
     email = email or typer.prompt("Admin email")
     try:

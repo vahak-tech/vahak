@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "vahak"
 version = "0.1.0"
-description = "Vahak: coordination and management for distributed scraping"
+description = "Vahak: lightweight fleet control for web data pipelines"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 dependencies = [

@@ -77,7 +77,7 @@ async def close_lost(session: AsyncSession, lost_after: timedelta, now: datetime
             target.status = "failed"
             job.last_error = "lost_retry_limit"
         else:
-            # The next grant creates the retry, with retry_of set, and bills it.
+            # The next grant creates the retry with retry_of set.
             target.status = "pending"
         trail.record(
             session,
@@ -185,9 +185,7 @@ async def _run_periodic_offloads(
     )
     queued: list[DeviceCommand] = []
     for src in sources:
-        has_dest = src.storage_target_id is not None or (
-            src.store_on_server and state.config.mode == "self_hosted"
-        )
+        has_dest = src.storage_target_id is not None or bool(src.store_on_server)
         if not has_dest:
             continue
         interval = timedelta(seconds=max(src.storage_interval or 300, 1))
@@ -219,7 +217,6 @@ async def _run_periodic_offloads(
                     org_id=src.org_id,
                     pages=pages,
                     only_missing_destination=src,
-                    mode=state.config.mode,
                 )
             )
     return queued

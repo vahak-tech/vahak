@@ -11,7 +11,6 @@ from vahak.models.work import (
     RateLimitState,
     Source,
     SourceRateLimit,
-    UsageCounter,
 )
 
 __all__ = [
@@ -39,6 +38,5 @@ __all__ = [
     "Source",
     "SourceRateLimit",
     "StorageTarget",
-    "UsageCounter",
     "User",
 ]

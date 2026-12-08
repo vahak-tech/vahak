@@ -117,9 +117,7 @@ async def crawl_delay_ms(
     return 0
 
 
-async def reset_refusals(
-    session: AsyncSession, memory: RateMemory, host: str, egress: str
-) -> None:
+async def reset_refusals(session: AsyncSession, memory: RateMemory, host: str, egress: str) -> None:
     memory.refusals.pop((host, egress), None)
     row = await entry(session, Scope.host.value, host, egress)
     if row is not None:

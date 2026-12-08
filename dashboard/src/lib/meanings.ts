@@ -16,7 +16,7 @@ export const meaningOf = (code: string | null | undefined) => (code ? ERROR_MEAN
 
 /** Events worth a look, and what each one means. */
 export const WORTH_A_LOOK = new Set([
-  "unmetered_request",
+  "ungranted_request",
   "sandbox_unsafe",
   "bundle_rejected",
   "execution_disabled_by_owner",
@@ -27,7 +27,7 @@ export const WORTH_A_LOOK = new Set([
 ]);
 
 export const EVENT_MEANING: Record<string, string> = {
-  unmetered_request: "A script made a request outside its one granted navigation.",
+  ungranted_request: "A script made a request outside its one granted navigation.",
   sandbox_unsafe: "A device's box failed its own test, so it ran nothing.",
   bundle_rejected: "A device refused a script: the signature or archive did not check out.",
   host_blocked: "A site refused a device repeatedly, so the host is paused for that address.",
@@ -50,7 +50,7 @@ export const EVENT_MEANING: Record<string, string> = {
   job_aborted: "A job was aborted.",
   storage_target_created: "An S3 storage target was configured.",
   export_created: "An export archive was built.",
-  purge_requested: "A purge request was issued for scraped copies.",
+  purge_requested: "A purge request was issued for collected copies.",
   login: "A pilot signed in.",
 };
 

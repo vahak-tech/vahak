@@ -34,7 +34,6 @@ async def _me(request: Request, user: User, token: str) -> dict:
         "user": {"email": user.email, "name": user.name, "read_only": user.read_only},
         "org": {"id": org.id, "name": org.name},
         "csrf_token": state.keys.csrf_token(token),
-        "mode": state.config.mode,
         "pilot_key_fingerprint": key_fingerprint(public_key) if public_key else None,
     }
 

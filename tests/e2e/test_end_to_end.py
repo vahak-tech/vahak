@@ -9,7 +9,7 @@ from e2e_helpers import TEST_IMAGE, Reply, needs_podman, upload_bundle
 from sqlalchemy import func, select
 
 from vahak.ids import utcnow
-from vahak.models import Attempt, UsageCounter
+from vahak.models import Attempt
 from vahak.tasks import reaper
 from vahan import config as vahan_config
 from vahan.gate import Gate
@@ -44,11 +44,9 @@ def job_reaches(pilot, job_id, status):
     return check
 
 
-async def billed(server):
+async def attempt_count(server):
     async with server.state.db.read() as session:
-        counter = await session.scalar(select(func.sum(UsageCounter.attempts))) or 0
-        rows = await session.scalar(select(func.count()).select_from(Attempt))
-    return counter, rows
+        return await session.scalar(select(func.count()).select_from(Attempt)) or 0
 
 
 async def test_a_vahan_pairs_and_shows_online(pilot, make_machine, eventually):
@@ -70,7 +68,7 @@ async def test_one_attempt_runs_and_is_counted_once(server, pilot, site, make_ma
     job = await start_job(pilot, [site.url("/quote")])
     detail = await eventually(job_reaches(pilot, job["id"], "completed"))
     assert [(a["status"], a["http_status"]) for a in detail["attempts"]] == [("succeeded", 200)]
-    assert await billed(server) == (1, 1)
+    assert await attempt_count(server) == 1
     assert site.paths() == ["/robots.txt", "/quote"]
     # The content stayed on the Vahan; the server holds only the record.
     saved = list((machine.home / "pages").glob("*.gz"))
@@ -88,7 +86,7 @@ async def test_two_vahans_behind_one_ip_are_spaced_by_the_rule(
     urls = [site.url(f"/p{i}") for i in range(5)]
     job = await start_job(pilot, urls, interval_ms=700)
     await eventually(job_reaches(pilot, job["id"], "completed"), timeout=20)
-    assert await billed(server) == (5, 5)
+    assert await attempt_count(server) == 5
     times = [at for path, at, _ in site.requests if path.startswith("/p")]
     gaps = [b - a for a, b in zip(times, times[1:], strict=False)]
     assert len(times) == 5 and min(gaps) >= 0.65, gaps
@@ -115,7 +113,7 @@ async def test_a_killed_vahan_is_recovered_by_another(
     assert [a["status"] for a in attempts] == ["lost", "succeeded"]
     assert attempts[1]["retry_of"] == attempts[0]["id"]
     assert attempts[1]["device_id"] == second.device_id
-    assert await billed(server) == (2, 2)
+    assert await attempt_count(server) == 2
     trail = (await pilot.get("/api/trail")).json()["events"]
     assert "attempt_lost" in [e["action"] for e in trail]
 
@@ -136,7 +134,7 @@ async def test_a_restarted_vahan_does_not_repeat_the_request(
     detail = await eventually(job_reaches(pilot, job["id"], "partially_completed"), timeout=20)
     assert [(a["status"], a["error"]) for a in detail["attempts"]] == [("failed", "interrupted")]
     assert site.paths().count("/slow") == 1
-    assert await billed(server) == (1, 1)
+    assert await attempt_count(server) == 1
 
 
 async def test_work_survives_a_server_restart(server, pilot, site, make_machine, eventually):
@@ -199,7 +197,8 @@ async def test_robots_is_honoured_end_to_end(server, pilot, site, make_machine, 
     assert detail["counts"] == {"blocked": 1, "succeeded": 1}
     assert "/no/entry" not in site.paths()
     async with server.state.db.read() as session:
-        assert await session.scalar(select(func.sum(UsageCounter.attempts))) == 1
+        aborted = await session.scalar(select(Attempt).where(Attempt.error == "blocked_by_robots"))
+        assert aborted is not None and aborted.status == "aborted"
 
 
 async def test_a_slow_robots_file_does_not_squeeze_the_gap_between_pages(

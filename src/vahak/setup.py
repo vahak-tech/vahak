@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 
 from vahak.auth.keys import ensure_master_key
 from vahak.auth.passwords import hash_password
-from vahak.config import SELF_HOSTED, Config
+from vahak.config import Config
 from vahak.db import Database
 from vahak.ids import utcnow
 from vahak.migrate import upgrade
@@ -38,7 +38,7 @@ async def has_org(config: Config) -> bool:
 async def create_instance(
     config: Config, email: str, password: str, org_name: str = "My Vahak"
 ) -> UUID:
-    """Self-hosted only: the one organisation and its admin."""
+    """Create the initial organisation and its admin user."""
     password_hash = hash_password(password)
     db = Database(config.database_url)
     try:
@@ -51,7 +51,6 @@ async def create_instance(
             session.add(
                 User(org_id=org.id, email=email.strip().lower(), password_hash=password_hash)
             )
-            await settings.put(session, settings.DEPLOYMENT_MODE, config.mode)
             await settings.put(session, settings.DEFAULT_ORG_ID, str(org.id))
             for key, value in settings.DEFAULTS.items():
                 await settings.put(session, key, value)
@@ -109,19 +108,11 @@ async def reset_password(config: Config, email: str, password: str) -> None:
 
 
 async def check_ready(config: Config, db: Database) -> None:
-    """Startup guards. A server that would mix up modes or orgs does not start."""
+    """Startup guard: ensure the instance has been initialised."""
     async with db.read() as session:
-        mode = await settings.get(session, settings.DEPLOYMENT_MODE)
-        if config.mode != SELF_HOSTED:
-            if mode not in (None, config.mode):
-                raise SetupError(f"This database belongs to a {mode} instance.")
-            return
-        if mode != SELF_HOSTED:
-            raise SetupError("This instance is not set up. Run `vahak migrate`.")
         orgs = list(await session.scalars(select(Org.id)))
-        default = await settings.get(session, settings.DEFAULT_ORG_ID)
-        if len(orgs) != 1 or str(orgs[0]) != default:
-            raise SetupError("A self-hosted instance needs exactly one organisation.")
+        if not orgs:
+            raise SetupError("This instance is not set up. Run `vahak migrate`.")
 
 
 def run(coroutine):

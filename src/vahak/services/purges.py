@@ -10,7 +10,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError, not_found
 from vahak.ids import new_id, utcnow
-from vahak.models import Device, DeviceCommand, Job, Page, PageBody, PageCopy, PurgeRequest, Source, StorageTarget
+from vahak.models import (
+    Device,
+    DeviceCommand,
+    Job,
+    Page,
+    PageBody,
+    PageCopy,
+    PurgeRequest,
+    Source,
+    StorageTarget,
+)
 from vahak.services import commands, s3, settings, storage
 from vahak.services.access import get_owned, owned
 from vahak.services.s3 import EndpointBlockedError, S3Error
@@ -86,13 +96,16 @@ async def create_purge(
         for p in pages:
             p_copies = by_page.get(p.id, [])
             has_device = any(c.location == "device" for c in p_copies)
-            has_offload = any(c.location in ("s3", "server") and c.status == "stored" for c in p_copies)
+            has_offload = any(
+                c.location in ("s3", "server") and c.status == "stored" for c in p_copies
+            )
             if has_device and not has_offload:
                 unbacked += 1
         if unbacked:
             raise ApiError(
                 ErrorCode.conflict,
-                f"{unbacked} page(s) have not been offloaded yet; offload first or pass force=true.",
+                f"{unbacked} page(s) have not been offloaded yet; "
+                "offload first or pass force=true.",
                 details={"unbacked_pages": unbacked},
             )
 
@@ -250,7 +263,7 @@ async def ack_purge(
 
     purge.deleted_count += newly_deleted
 
-    # Mark this device's matching purge_pages command(s) acked, and complete request when all finish.
+    # Mark matching purge_pages command(s) acked and complete when all finish.
     pending_cmds = list(
         await session.scalars(
             owned(DeviceCommand, org_id).where(

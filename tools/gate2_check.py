@@ -227,7 +227,6 @@ def main() -> int:
             device = api.get("/api/devices").json()["devices"][0]
             events = [e["action"] for e in api.get("/api/trail").json()["events"]]
         database = sqlite3.connect(work / "server" / "vahak.db")
-        counted = database.execute("SELECT SUM(attempts) FROM usage_counters").fetchone()[0]
         rows = database.execute("SELECT COUNT(*) FROM attempts").fetchone()[0]
         database.close()
         saved = {}
@@ -245,19 +244,19 @@ def main() -> int:
                 f"  attempt {attempt['number']}  {attempt['status']:<10} "
                 f"{attempt['http_status'] or '-':<4} {attempt['error'] or ''} {attempt['url']}"
             )
-        print(f"counted         {counted} (attempt rows: {rows})")
+        print(f"attempts        {rows}")
         print(f"saved on Vahan  {len(saved)} page(s)")
         checks = {
             "device online": device["online"],
             "sandbox tested ok": device["sandbox_status"] == "ok",
             "quotes job completed": detail["status"] == "completed",
             "hostile job completed": hostile["status"] == "completed",
-            "four attempts, each counted once": counted == rows == 4,
+            "four attempts recorded": rows == 4,
             "three quote pages saved with content": len(quote_pages) == 3
             and all(p["status"] == 200 and p["quote"] for p in quote_pages),
             "the hostile script reached nothing": len(escapes) == 1
             and escapes[0]["escaped"] is False,
-            "no unmetered requests recorded": "unmetered_request" not in events,
+            "no ungranted requests recorded": "ungranted_request" not in events,
         }
         if local:
             times = [at for path, at in StandIn.requests if path.startswith("/page/")]

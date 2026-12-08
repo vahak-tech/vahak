@@ -95,9 +95,6 @@ async def pairing_request(body: PairingRequestRequest, request: Request) -> Pair
     if wait:
         raise too_many(wait)
     async with state.db.write() as session:
-        if state.config.mode != "self_hosted":
-            # Managed owners need a per-org request address, which comes after v1.
-            raise not_found()
         org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
         device = await pairing.owner_request(session, org_id, body, ip)
     state.hub.publish(org_id, "pairing_request", device.id)
@@ -197,7 +194,6 @@ async def attempt_result(
             attempt_id,
             body,
             utcnow(),
-            mode=state.config.mode,
         )
     state.hub.publish(org_id, "attempt", attempt_id)
     state.hub.publish(org_id, "job", outcome.job_id)
@@ -330,7 +326,11 @@ async def ack_command(
                             req_row = await session.get(RelayRequest, UUID(str(raw_req_id)))
                         except ValueError:
                             req_row = None
-                        if req_row is not None and req_row.org_id == org_id and req_row.status == "pending":
+                        if (
+                            req_row is not None
+                            and req_row.org_id == org_id
+                            and req_row.status == "pending"
+                        ):
                             req_row.status = (
                                 "completed" if body.status == AckStatus.completed else "failed"
                             )
