@@ -7,7 +7,7 @@ import hmac
 import ipaddress
 import socket
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -123,7 +123,7 @@ def _sign_headers(
     extra_headers: dict[str, str] | None = None,
     now: datetime | None = None,
 ) -> dict[str, str]:
-    now = now or datetime.now(UTC)
+    now = now or datetime.now(timezone.utc)
     amz_date = now.strftime("%Y%m%dT%H%M%SZ")
     date_stamp = now.strftime("%Y%m%d")
 
