@@ -106,8 +106,11 @@ class Job(Base):
         tenant_fk("parent_job_id", "jobs"),
         tenant_fk("bundle_id", "bundles"),
         tenant_fk("requested_by_user_id", "users"),
+        tenant_fk("schedule_id", "job_schedules"),
+        tenant_fk("on_complete_storage_target_id", "storage_targets"),
         one_of("status", JobStatus),
         one_of("start_mode", StartMode),
+        one_of("on_complete_export_format", ("zip", "jsonl")),
         # In v1 a job feeds at most one follow-up job.
         Index(
             "uq_jobs_parent_job_id",
@@ -136,6 +139,12 @@ class Job(Base):
     total_failed_urls: Mapped[int] = mapped_column(default=0)
     last_error: Mapped[str | None]
     parameters: Mapped[Any] = mapped_column(JSON, default=dict)
+    schedule_id: Mapped[UUID | None]
+    on_complete_export_format: Mapped[str | None]
+    on_complete_storage_target_id: Mapped[UUID | None]
+    on_complete_webhook_url: Mapped[str | None] = mapped_column(String(2048))
+    on_complete_webhook_secret_ciphertext: Mapped[str | None]
+    completion_sink_pending: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = created_at()
 
 
@@ -231,3 +240,40 @@ class RateLimitState(Base):
     refusal_count: Mapped[int] = mapped_column(default=0)
     crawl_delay_ms: Mapped[int] = mapped_column(default=0)
     crawl_delay_until: Mapped[datetime | None]
+
+
+class JobSchedule(Base):
+    """Recurring interval or cron job trigger per source."""
+
+    __tablename__ = "job_schedules"
+    __table_args__ = (
+        tenant_key(),
+        tenant_fk("source_id", "sources"),
+        tenant_fk("on_complete_storage_target_id", "storage_targets"),
+        tenant_fk("created_by_user_id", "users"),
+        one_of("kind", ("interval", "cron")),
+        one_of("on_complete_export_format", ("zip", "jsonl")),
+        Index(None, "org_id", "source_id"),
+        Index(None, "enabled", "next_run_at"),
+    )
+
+    id: Mapped[UUID] = pk()
+    org_id: Mapped[UUID] = org_column()
+    source_id: Mapped[UUID]
+    name: Mapped[str] = mapped_column(String(120))
+    enabled: Mapped[bool] = mapped_column(default=True)
+    kind: Mapped[str]
+    interval_seconds: Mapped[int | None]
+    cron_expr: Mapped[str | None] = mapped_column(String(120))
+    urls: Mapped[Any] = mapped_column(JSON, default=list)
+    parameters: Mapped[Any] = mapped_column(JSON, default=dict)
+    allow_concurrent: Mapped[bool] = mapped_column(default=False)
+    on_complete_export_format: Mapped[str | None]
+    on_complete_storage_target_id: Mapped[UUID | None]
+    on_complete_webhook_url: Mapped[str | None] = mapped_column(String(2048))
+    on_complete_webhook_secret_ciphertext: Mapped[str | None]
+    next_run_at: Mapped[datetime]
+    last_run_at: Mapped[datetime | None]
+    last_job_id: Mapped[UUID | None]
+    created_by_user_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = created_at()

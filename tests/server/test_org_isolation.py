@@ -85,6 +85,7 @@ async def populate(app, boss):
     await boss.post(f"/api/devices/{vahan.device_id}/pause")
     state = app.state.vahak
     state.s3_transport = _httpx.MockTransport(lambda req: _httpx.Response(200))
+    state.alert_transport = _httpx.MockTransport(lambda req: _httpx.Response(200))
     storage_target = (
         await boss.post(
             "/api/storage-targets",
@@ -126,6 +127,29 @@ async def populate(app, boss):
         )
         session.add(exp_row)
         session.add(page_row)
+    schedule = (
+        await boss.post(
+            "/api/schedules",
+            json={
+                "source_id": source["id"],
+                "name": f"{MARK}-sched",
+                "kind": "interval",
+                "interval_seconds": 3600,
+                "urls": [f"https://{MARK}.example.com/1"],
+            },
+        )
+    ).json()
+    alert = (
+        await boss.post(
+            "/api/alerts",
+            json={
+                "name": f"{MARK}-alert",
+                "kind": "webhook",
+                "events": ["job_completed"],
+                "endpoint_url": "https://hooks.example.com/iso",
+            },
+        )
+    ).json()
     ids = {
         "code_id": code["id"],
         "device_id": vahan.device_id,
@@ -136,6 +160,8 @@ async def populate(app, boss):
         "request_id": code["device_id"],
         "export_id": str(exp_row.id),
         "page_id": str(page_row.id),
+        "schedule_id": schedule["id"],
+        "channel_id": alert["id"],
     }
     _ = storage_target
     return vahan, ids, grant, str(command.id)

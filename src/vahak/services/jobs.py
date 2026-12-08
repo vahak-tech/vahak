@@ -102,10 +102,15 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
     if first_time:
         source.total_runs += 1
     source.last_run_at, source.last_run_status = utcnow(), status
-    if status != JobStatus.aborted.value and job.total_pages > 0:
-        follow_up = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
-        if follow_up is not None:
-            await _maybe_start_follow_up(session, job, follow_up)
+    if status != JobStatus.aborted.value:
+        if job.on_complete_export_format or job.on_complete_webhook_url:
+            job.completion_sink_pending = True
+        if job.total_pages > 0:
+            follow_up = await session.scalar(
+                owned(Job, job.org_id).where(Job.parent_job_id == job.id)
+            )
+            if follow_up is not None:
+                await _maybe_start_follow_up(session, job, follow_up)
 
 
 def _effective_instruction(
@@ -121,7 +126,7 @@ def _effective_instruction(
 async def create(
     session: AsyncSession,
     org_id: UUID,
-    user_id: UUID,
+    user_id: UUID | None,
     source_id: UUID,
     urls: list[str],
     *,
@@ -129,6 +134,11 @@ async def create(
     parent_job_id: UUID | None = None,
     start_mode: StartMode = StartMode.after_endpoints,
     parameters: dict | None = None,
+    schedule_id: UUID | None = None,
+    on_complete_export_format: str | None = None,
+    on_complete_storage_target_id: UUID | None = None,
+    on_complete_webhook_url: str | None = None,
+    on_complete_webhook_secret_ciphertext: str | None = None,
 ) -> Job:
     source = await get_owned(session, Source, org_id, source_id)
     if source.archived_at:
@@ -176,6 +186,11 @@ async def create(
         bundle_id=UUID(source.instruction["bundle_id"]) if source.instruction else None,
         start_mode=start_mode.value,
         parameters=eff_params,
+        schedule_id=schedule_id,
+        on_complete_export_format=on_complete_export_format,
+        on_complete_storage_target_id=on_complete_storage_target_id,
+        on_complete_webhook_url=on_complete_webhook_url,
+        on_complete_webhook_secret_ciphertext=on_complete_webhook_secret_ciphertext,
     )
     session.add(job)
     await session.flush()

@@ -10,7 +10,7 @@ from vahak import setup, signing
 from vahak.auth.passwords import RULE
 from vahak.config import Config
 from vahak.db import Database
-from vahak.services import settings
+from vahak.services import mcp, settings
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -260,6 +260,23 @@ def bundle_add(
     except Exception as problem:  # the ApiError message says what is wrong
         _fail(problem)
     typer.echo(f"Added {view['name']} v{view['version']} ({view['sha256'][:12]}).")
+
+
+@app.command("mcp")
+def run_mcp(
+    org_id: str | None = typer.Option(
+        None, "--org-id", help="Workspace UUID (defaults to the instance default org)."
+    ),
+) -> None:
+    """Run the Model Context Protocol (MCP) JSON-RPC server over stdio."""
+    from uuid import UUID
+
+    try:
+        parsed_org = UUID(org_id) if org_id else None
+    except ValueError as problem:
+        _fail(problem)
+        return
+    mcp.serve_stdio(Config.from_env(), org_id=parsed_org)
 
 
 if __name__ == "__main__":

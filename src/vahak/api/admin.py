@@ -4,7 +4,7 @@ import asyncio
 import base64
 from collections import defaultdict
 from datetime import timedelta
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import unquote
 from uuid import UUID
 
@@ -20,6 +20,8 @@ from vahak.api.errors import ApiError, not_found
 from vahak.auth import sessions
 from vahak.ids import new_id, utcnow
 from vahak.models import (
+    AlertChannel,
+    AlertDelivery,
     Attempt,
     Bundle,
     Device,
@@ -27,6 +29,7 @@ from vahak.models import (
     Export,
     Heartbeat,
     Job,
+    JobSchedule,
     JobTarget,
     Page,
     PageCopy,
@@ -39,13 +42,17 @@ from vahak.models import (
     StorageTarget,
 )
 from vahak.services import (
+    alerts,
     bundles,
     commands,
     exports,
     jobs,
+    mcp,
     pairing,
     purges,
     rate_limits,
+    schedules,
+    settings,
     source_state,
     storage,
     trail,
@@ -163,6 +170,62 @@ class NewJob(Strict):
     parent_job_id: UUID | None = None
     start_mode: StartMode = StartMode.after_endpoints
     parameters: dict | None = None
+    on_complete_export_format: Literal["zip", "jsonl"] | None = None
+    on_complete_storage_target_id: UUID | None = None
+    on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
+    on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+
+
+class NewSchedule(Strict):
+    source_id: UUID
+    name: str = Field(min_length=1, max_length=120)
+    kind: Literal["interval", "cron"]
+    interval_seconds: int | None = Field(default=None, ge=60, le=31_536_000)
+    cron_expr: str | None = Field(default=None, max_length=120)
+    urls: list[str] = Field(min_length=1, max_length=10_000)
+    parameters: dict | None = None
+    allow_concurrent: bool = False
+    enabled: bool = True
+    on_complete_export_format: Literal["zip", "jsonl"] | None = None
+    on_complete_storage_target_id: UUID | None = None
+    on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
+    on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+
+
+class ScheduleChange(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    enabled: bool | None = None
+    kind: Literal["interval", "cron"] | None = None
+    interval_seconds: int | None = Field(default=None, ge=60, le=31_536_000)
+    cron_expr: str | None = Field(default=None, max_length=120)
+    urls: list[str] | None = Field(default=None, min_length=1, max_length=10_000)
+    parameters: dict | None = None
+    allow_concurrent: bool | None = None
+    on_complete_export_format: Literal["zip", "jsonl"] | None = None
+    on_complete_storage_target_id: UUID | None = None
+    on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
+    on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+
+
+class NewAlertChannel(Strict):
+    name: str = Field(min_length=1, max_length=120)
+    kind: Literal["webhook", "slack", "discord", "email"]
+    events: list[str] = Field(min_length=1, max_length=20)
+    source_id: UUID | None = None
+    endpoint_url: str | None = Field(default=None, max_length=2048)
+    secret: str | None = Field(default=None, max_length=512)
+    config: dict[str, Any] = Field(default_factory=dict)
+    enabled: bool = True
+
+
+class AlertChannelChange(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=120)
+    enabled: bool | None = None
+    events: list[str] | None = Field(default=None, min_length=1, max_length=20)
+    source_id: UUID | None = None
+    endpoint_url: str | None = Field(default=None, max_length=2048)
+    secret: str | None = Field(default=None, max_length=512)
+    config: dict[str, Any] | None = None
 
 
 class JobChange(Strict):
@@ -943,6 +1006,19 @@ async def _announce(request: Request, org_id: UUID, job_id: UUID, *, nudge: bool
 async def create_job(body: NewJob, request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.write() as session:
+        clean_webhook = await schedules._validate_sink_fields(
+            session,
+            state,
+            who.org_id,
+            fmt=body.on_complete_export_format,
+            storage_target_id=body.on_complete_storage_target_id,
+            webhook_url=body.on_complete_webhook_url,
+        )
+        secret_cipher = (
+            state.keys.encrypt_secret(body.on_complete_webhook_secret)
+            if body.on_complete_webhook_secret
+            else None
+        )
         row = await jobs.create(
             session,
             who.org_id,
@@ -953,6 +1029,10 @@ async def create_job(body: NewJob, request: Request, who: Admin = Who):
             parent_job_id=body.parent_job_id,
             start_mode=body.start_mode,
             parameters=body.parameters,
+            on_complete_export_format=body.on_complete_export_format,
+            on_complete_storage_target_id=body.on_complete_storage_target_id,
+            on_complete_webhook_url=clean_webhook,
+            on_complete_webhook_secret_ciphertext=secret_cipher,
         )
         trail.record(
             session,
@@ -1360,6 +1440,7 @@ async def list_pages(
     job_id: UUID | None = None,
     source_id: UUID | None = None,
     http_status: int | None = None,
+    changed: bool | None = None,
     limit: int = Query(default=500, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
     who: Admin = Who,
@@ -1376,6 +1457,8 @@ async def list_pages(
             )
         if http_status is not None:
             q = q.where(Page.http_status == http_status)
+        if changed is not None:
+            q = q.where(Page.changed.is_(changed))
         total = await session.scalar(select(func.count()).select_from(q.subquery())) or 0
         rows = list(
             await session.scalars(
@@ -1557,3 +1640,275 @@ async def live_feed(request: Request, who: Admin = Who):
         ping=state.config.ping_interval_s,
         ping_message_factory=lambda: ServerSentEvent(comment="ping"),
     )
+
+
+# --- schedules ---------------------------------------------------------------
+
+
+@router.get("/schedules")
+async def list_schedules(
+    request: Request,
+    source_id: UUID | None = None,
+    who: Admin = Who,
+):
+    async with app_state(request).db.read() as session:
+        q = owned(JobSchedule, who.org_id)
+        if source_id is not None:
+            await get_owned(session, Source, who.org_id, source_id)
+            q = q.where(JobSchedule.source_id == source_id)
+        rows = list(await session.scalars(q.order_by(JobSchedule.created_at.desc())))
+        src_names = {s.id: s.name for s in await session.scalars(owned(Source, who.org_id))}
+        return {"schedules": [views.schedule(r, src_names.get(r.source_id, "")) for r in rows]}
+
+
+@router.post("/schedules", status_code=201)
+async def create_schedule(body: NewSchedule, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await schedules.create_schedule(
+            session,
+            state,
+            org_id=who.org_id,
+            user_id=who.user.id,
+            source_id=body.source_id,
+            name=body.name,
+            kind=body.kind,
+            urls=body.urls,
+            interval_seconds=body.interval_seconds,
+            cron_expr=body.cron_expr,
+            parameters=body.parameters,
+            allow_concurrent=body.allow_concurrent,
+            enabled=body.enabled,
+            on_complete_export_format=body.on_complete_export_format,
+            on_complete_storage_target_id=body.on_complete_storage_target_id,
+            on_complete_webhook_url=body.on_complete_webhook_url,
+            on_complete_webhook_secret=body.on_complete_webhook_secret,
+        )
+        src = await get_owned(session, Source, who.org_id, row.source_id)
+        trail.record(
+            session,
+            who.org_id,
+            "schedule_created",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="schedule",
+            object_id=row.id,
+            kind=row.kind,
+        )
+        view = views.schedule(row, src.name)
+    state.hub.publish(who.org_id, "schedule", row.id)
+    return view
+
+
+@router.get("/schedules/{schedule_id}")
+async def get_schedule(schedule_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
+        src = await get_owned(session, Source, who.org_id, row.source_id)
+        return views.schedule(row, src.name)
+
+
+@router.patch("/schedules/{schedule_id}")
+async def patch_schedule(
+    schedule_id: UUID, body: ScheduleChange, request: Request, who: Admin = Who
+):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
+        await schedules.update_schedule(
+            session,
+            state,
+            row,
+            name=body.name,
+            enabled=body.enabled,
+            kind=body.kind,
+            interval_seconds=body.interval_seconds,
+            cron_expr=body.cron_expr,
+            urls=body.urls,
+            parameters=body.parameters,
+            allow_concurrent=body.allow_concurrent,
+            on_complete_export_format=body.on_complete_export_format,
+            on_complete_storage_target_id=body.on_complete_storage_target_id,
+            on_complete_webhook_url=body.on_complete_webhook_url,
+            on_complete_webhook_secret=body.on_complete_webhook_secret,
+            fields_set=body.model_fields_set,
+        )
+        src = await get_owned(session, Source, who.org_id, row.source_id)
+        view = views.schedule(row, src.name)
+    state.hub.publish(who.org_id, "schedule", schedule_id)
+    return view
+
+
+@router.post("/schedules/{schedule_id}/run")
+async def trigger_schedule_now(schedule_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
+        job = await schedules.trigger_schedule(
+            session, row, utcnow(), user_id=who.user.id, force=True
+        )
+        view = await _job_view(session, who.org_id, job)
+    await _announce(request, who.org_id, job.id, nudge=True)
+    state.hub.publish(who.org_id, "schedule", schedule_id)
+    return view
+
+
+@router.delete("/schedules/{schedule_id}", status_code=204)
+async def delete_schedule(schedule_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
+        for job_row in await session.scalars(
+            owned(Job, who.org_id).where(Job.schedule_id == schedule_id)
+        ):
+            job_row.schedule_id = None
+        await session.delete(row)
+    state.hub.publish(who.org_id, "schedule", schedule_id)
+    return Response(status_code=204)
+
+
+# --- alerts ------------------------------------------------------------------
+
+
+@router.get("/alerts")
+async def list_alerts(request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        rows = list(
+            await session.scalars(
+                owned(AlertChannel, who.org_id).order_by(AlertChannel.created_at.desc())
+            )
+        )
+        return {"alerts": [views.alert_channel(r) for r in rows]}
+
+
+@router.post("/alerts", status_code=201)
+async def create_alert(body: NewAlertChannel, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await alerts.create_channel(
+            session,
+            state,
+            org_id=who.org_id,
+            user_id=who.user.id,
+            name=body.name,
+            kind=body.kind,
+            events=body.events,
+            source_id=body.source_id,
+            endpoint_url=body.endpoint_url,
+            secret=body.secret,
+            config=body.config,
+            enabled=body.enabled,
+        )
+        trail.record(
+            session,
+            who.org_id,
+            "alert_channel_created",
+            actor_type="user",
+            actor_id=who.user.id,
+            object_type="alert",
+            object_id=row.id,
+            kind=row.kind,
+        )
+        view = views.alert_channel(row)
+    state.hub.publish(who.org_id, "alert", row.id)
+    return view
+
+
+@router.get("/alerts/{channel_id}")
+async def get_alert(channel_id: UUID, request: Request, who: Admin = Who):
+    async with app_state(request).db.read() as session:
+        row = await get_owned(session, AlertChannel, who.org_id, channel_id)
+        deliveries = list(
+            await session.scalars(
+                owned(AlertDelivery, who.org_id)
+                .where(AlertDelivery.channel_id == channel_id)
+                .order_by(AlertDelivery.created_at.desc(), AlertDelivery.id.desc())
+                .limit(50)
+            )
+        )
+        return {
+            **views.alert_channel(row),
+            "deliveries": [views.alert_delivery(d) for d in deliveries],
+        }
+
+
+@router.patch("/alerts/{channel_id}")
+async def patch_alert(
+    channel_id: UUID, body: AlertChannelChange, request: Request, who: Admin = Who
+):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, AlertChannel, who.org_id, channel_id)
+        if body.name is not None:
+            clean = body.name.strip()
+            if not clean:
+                raise ApiError(ErrorCode.invalid_request, "Alert channel name cannot be empty.")
+            row.name = clean
+        if body.enabled is not None:
+            row.enabled = body.enabled
+        if body.events is not None:
+            row.events = alerts.validate_events(body.events)
+        if "source_id" in body.model_fields_set:
+            if body.source_id is not None:
+                await get_owned(session, Source, who.org_id, body.source_id)
+            row.source_id = body.source_id
+        if body.endpoint_url is not None and row.kind in ("webhook", "slack", "discord"):
+            allow_private = bool(await settings.get(session, settings.ALLOW_PRIVATE_STORAGE))
+            row.endpoint_url = alerts.validate_webhook_url(
+                body.endpoint_url, allow_private=allow_private, state=state
+            )
+        if "secret" in body.model_fields_set:
+            row.secret_ciphertext = state.keys.encrypt_secret(body.secret) if body.secret else None
+        if body.config is not None:
+            row.config = dict(body.config)
+        view = views.alert_channel(row)
+    state.hub.publish(who.org_id, "alert", channel_id)
+    return view
+
+
+@router.post("/alerts/{channel_id}/test")
+async def test_alert_channel(channel_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.read() as session:
+        await get_owned(session, AlertChannel, who.org_id, channel_id)
+    deliveries = await alerts.emit_event(
+        state,
+        who.org_id,
+        "job_completed",
+        {"job_id": str(new_id()), "total_pages": 1, "test": True},
+        channel_id=channel_id,
+    )
+    return {"delivery": views.alert_delivery(deliveries[0]) if deliveries else None}
+
+
+@router.delete("/alerts/{channel_id}", status_code=204)
+async def delete_alert(channel_id: UUID, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        row = await get_owned(session, AlertChannel, who.org_id, channel_id)
+        for dl in await session.scalars(
+            owned(AlertDelivery, who.org_id).where(AlertDelivery.channel_id == channel_id)
+        ):
+            await session.delete(dl)
+        await session.delete(row)
+    state.hub.publish(who.org_id, "alert", channel_id)
+    return Response(status_code=204)
+
+
+# --- MCP HTTP endpoint -------------------------------------------------------
+
+
+@router.post("/mcp")
+async def mcp_rpc(body: dict[str, Any], request: Request, who: Admin = Who):
+    state = app_state(request)
+    resp = await mcp.handle_message(
+        state,
+        who.org_id,
+        who.user.id,
+        body,
+        read_only=who.user.read_only,
+        nudge=lambda: job_available(state, who.org_id),
+    )
+    if resp is None:
+        return Response(status_code=204)
+    return resp

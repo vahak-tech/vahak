@@ -1,4 +1,5 @@
 import { createBrowserRouter } from "react-router";
+import { Alerts } from "@/routes/alerts";
 import { Bundles } from "@/routes/bundles";
 import { BundleDetail } from "@/routes/bundle-detail";
 import { DeviceDetail } from "@/routes/device-detail";
@@ -36,6 +37,7 @@ export const router = createBrowserRouter([
           { path: "jobs/:id", Component: JobDetail },
           { path: "hosts", Component: Hosts },
           { path: "storage", Component: Storage },
+          { path: "alerts", Component: Alerts },
           { path: "events", Component: Events },
           { path: "*", Component: NotFound },
         ],

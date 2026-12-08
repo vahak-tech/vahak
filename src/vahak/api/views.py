@@ -4,12 +4,15 @@ from datetime import timedelta
 
 from vahak.ids import utcnow
 from vahak.models import (
+    AlertChannel,
+    AlertDelivery,
     Attempt,
     Device,
     Event,
     Export,
     Heartbeat,
     Job,
+    JobSchedule,
     JobTarget,
     Page,
     PageCopy,
@@ -163,6 +166,10 @@ def job(row: Job, source_name: str, counts: dict[str, int]) -> dict:
             "total_failed_urls",
             "last_error",
             "parameters",
+            "schedule_id",
+            "on_complete_export_format",
+            "on_complete_storage_target_id",
+            "on_complete_webhook_url",
             "created_at",
         ),
         "parent_job_id": str(row.parent_job_id) if row.parent_job_id else None,
@@ -240,6 +247,9 @@ def page(row: Page, copies: list[PageCopy] | None = None) -> dict:
             "fetched_at",
             "content_hash",
             "size_bytes",
+            "previous_page_id",
+            "previous_hash",
+            "changed",
         ),
         "copies": [page_copy(c) for c in copy_list],
         "locations": sorted(
@@ -309,3 +319,62 @@ def event(row: Event) -> dict:
 
 def heartbeat(row: Heartbeat) -> dict:
     return pick(row, "id", "at", "cpu_percent", "ram_percent", "active_job_id")
+
+
+def schedule(row: JobSchedule, source_name: str = "") -> dict:
+    return {
+        **pick(
+            row,
+            "id",
+            "source_id",
+            "name",
+            "enabled",
+            "kind",
+            "interval_seconds",
+            "cron_expr",
+            "urls",
+            "parameters",
+            "allow_concurrent",
+            "on_complete_export_format",
+            "on_complete_storage_target_id",
+            "on_complete_webhook_url",
+            "next_run_at",
+            "last_run_at",
+            "last_job_id",
+            "created_at",
+        ),
+        "has_webhook_secret": bool(row.on_complete_webhook_secret_ciphertext),
+        "source_name": source_name,
+    }
+
+
+def alert_channel(row: AlertChannel) -> dict:
+    return {
+        **pick(
+            row,
+            "id",
+            "name",
+            "kind",
+            "enabled",
+            "events",
+            "source_id",
+            "endpoint_url",
+            "config",
+            "created_at",
+        ),
+        "has_secret": bool(row.secret_ciphertext),
+    }
+
+
+def alert_delivery(row: AlertDelivery) -> dict:
+    return pick(
+        row,
+        "id",
+        "channel_id",
+        "event_type",
+        "status",
+        "http_status",
+        "error",
+        "payload",
+        "created_at",
+    )

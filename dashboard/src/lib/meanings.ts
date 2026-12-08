@@ -23,6 +23,7 @@ export const WORTH_A_LOOK = new Set([
   "execution_disabled_by_owner",
   "host_blocked",
   "job_paused_by_policy",
+  "completion_sink_failed",
   "attempt_lost",
   "command_failed",
   "login_failed",
@@ -57,6 +58,11 @@ export const EVENT_MEANING: Record<string, string> = {
   storage_target_created: "An S3 storage target was configured.",
   export_created: "An export archive was built.",
   purge_requested: "A purge request was issued for collected copies.",
+  schedule_created: "A recurring cron/interval job schedule was created.",
+  schedule_triggered: "A scheduled job run started.",
+  schedule_skipped: "A scheduled run was skipped because its source was archived or missing a script.",
+  alert_channel_created: "An outbound alert or webhook channel was added.",
+  completion_sink_failed: "A job completion export or webhook sink failed.",
   login: "A pilot signed in.",
 };
 
@@ -66,6 +72,7 @@ export function eventGroup(action: string): EventGroup {
   if (WORTH_A_LOOK.has(action) && action !== "login_failed") return "needs_a_look";
   if (action === "login_failed") return "access";
   if (/^(device_|pairing_|token_)/.test(action)) return "devices";
-  if (/^(job_|bundle_|host_|attempt_|export_|purge_|storage_)/.test(action)) return "jobs";
+  if (/^(job_|bundle_|host_|attempt_|export_|purge_|storage_|schedule_|completion_)/.test(action)) return "jobs";
+  if (/^(alert_)/.test(action)) return "access";
   return "access";
 }

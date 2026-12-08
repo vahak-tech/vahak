@@ -64,6 +64,10 @@ export type Job = {
   parent_job_id: string | null;
   start_mode: "after_endpoints" | "as_they_arrive";
   parameters?: Record<string, unknown>;
+  schedule_id?: string | null;
+  on_complete_export_format?: "zip" | "jsonl" | null;
+  on_complete_storage_target_id?: string | null;
+  on_complete_webhook_url?: string | null;
   status: string;
   counts: Record<string, number>;
   total_pages: number;
@@ -145,9 +149,58 @@ export type PageRecord = {
   error: string | null;
   fetched_at: string;
   content_hash: string | null;
+  previous_page_id?: string | null;
+  previous_hash?: string | null;
+  changed?: boolean | null;
   size_bytes: number | null;
   locations?: ("device" | "s3" | "server")[];
   copies?: PageCopy[];
+};
+
+export type JobSchedule = {
+  id: string;
+  source_id: string;
+  source_name: string;
+  name: string;
+  enabled: boolean;
+  kind: "interval" | "cron";
+  interval_seconds: number | null;
+  cron_expr: string | null;
+  urls: string[];
+  parameters: Record<string, unknown>;
+  allow_concurrent: boolean;
+  on_complete_export_format: "zip" | "jsonl" | null;
+  on_complete_storage_target_id: string | null;
+  on_complete_webhook_url: string | null;
+  has_webhook_secret: boolean;
+  next_run_at: string;
+  last_run_at: string | null;
+  last_job_id: string | null;
+  created_at: string;
+};
+
+export type AlertChannel = {
+  id: string;
+  name: string;
+  kind: "webhook" | "slack" | "discord" | "email";
+  enabled: boolean;
+  events: string[];
+  source_id: string | null;
+  endpoint_url: string | null;
+  has_secret: boolean;
+  config: Record<string, unknown>;
+  created_at: string;
+};
+
+export type AlertDelivery = {
+  id: string;
+  channel_id: string;
+  event_type: string;
+  status: "sent" | "failed";
+  http_status: number | null;
+  error: string | null;
+  payload: Record<string, unknown>;
+  created_at: string;
 };
 
 export type StorageTarget = {

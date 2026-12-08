@@ -20,6 +20,7 @@ class AppState:
     memory: RateMemory = field(default_factory=RateMemory)
     limits: Limits = field(default_factory=Limits)
     s3_transport: Any = None
+    alert_transport: Any = None
 
     @classmethod
     def open(cls, config: Config) -> "AppState":

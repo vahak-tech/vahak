@@ -23,7 +23,18 @@ from vahak.models import (
     Source,
     SourceRateLimit,
 )
-from vahak.services import commands, jobs, rate_limits, settings, source_state, storage, trail
+from vahak.services import (
+    alerts,
+    commands,
+    jobs,
+    rate_limits,
+    schedules,
+    settings,
+    sinks,
+    source_state,
+    storage,
+    trail,
+)
 from vahak.services.access import get_owned
 from vahak.services.urls import host_of
 
@@ -241,11 +252,41 @@ async def _affected_sources(session: AsyncSession, ended_hosts: set[str]) -> lis
     ]
 
 
+async def _detect_offline_devices(
+    session: AsyncSession, offline_after: timedelta, now: datetime
+) -> list[dict]:
+    cutoff = now - offline_after
+    rows = list(
+        await session.scalars(
+            select(Device).where(
+                Device.status == "paired",
+                Device.last_seen_at.is_not(None),
+                Device.last_seen_at < cutoff,
+                Device.offline_alerted_at.is_(None),
+            )
+        )
+    )
+    out: list[dict] = []
+    for dev in rows:
+        dev.offline_alerted_at = now
+        out.append(
+            {
+                "org_id": dev.org_id,
+                "device_id": str(dev.id),
+                "device_name": dev.name,
+                "last_seen_at": dev.last_seen_at.isoformat() if dev.last_seen_at else None,
+            }
+        )
+    return out
+
+
 async def run_once(state, now: datetime | None = None) -> list[Attempt]:
     now = now or utcnow()
     ended_hosts: set[str] = set()
     expired_relays: list[RelayRequest] = []
     push_cmds: list[DeviceCommand] = []
+    scheduled_jobs: list[Job] = []
+    offline_devices: list[dict] = []
     async with state.db.write() as session:
         lost = await close_lost(session, timedelta(seconds=state.config.lost_after_s), now)
         held = await session.scalars(
@@ -266,6 +307,10 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
             ended_hosts.add(row.name)
         expired_relays = await prune(session, now)
         push_cmds = await _run_periodic_offloads(session, state, now)
+        scheduled_jobs = await schedules.run_due_schedules(session, now)
+        offline_devices = await _detect_offline_devices(
+            session, timedelta(seconds=state.config.offline_after_s), now
+        )
 
     for req in expired_relays:
         state.hub.fail_relay(req.id, TimeoutError("Relay request expired."))
@@ -285,10 +330,24 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
     for attempt in lost:
         state.hub.publish(attempt.org_id, "attempt", attempt.id)
         state.hub.publish(attempt.org_id, "job", attempt.job_id)
-    if lost:
+    for job in scheduled_jobs:
+        state.hub.publish(job.org_id, "job", job.id)
+        if job.schedule_id:
+            state.hub.publish(job.org_id, "schedule", job.schedule_id)
+    for info in offline_devices:
+        await alerts.emit_event(
+            state,
+            info["org_id"],
+            "device_offline",
+            {k: v for k, v in info.items() if k != "org_id"},
+        )
+        state.hub.publish(info["org_id"], "device", info["device_id"])
+    await sinks.process_pending_sinks(state, now)
+    nudge_orgs = {a.org_id for a in lost} | {j.org_id for j in scheduled_jobs}
+    if nudge_orgs:
         from vahak.services.nudge import job_available
 
-        for org_id in {a.org_id for a in lost}:
+        for org_id in nudge_orgs:
             await job_available(state, org_id)
     state.limits.prune()
     return lost

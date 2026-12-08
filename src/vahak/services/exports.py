@@ -46,6 +46,9 @@ def _build_jsonl(items: list[tuple[Page, bytes]]) -> bytes:
             "http_status": page.http_status,
             "fetched_at": page.fetched_at.isoformat(),
             "content_hash": page.content_hash,
+            "previous_hash": page.previous_hash,
+            "previous_page_id": str(page.previous_page_id) if page.previous_page_id else None,
+            "changed": page.changed,
             "size_bytes": len(raw),
         }
         try:
@@ -74,6 +77,11 @@ def _build_zip(items: list[tuple[Page, bytes]]) -> bytes:
                         "http_status": page.http_status,
                         "fetched_at": page.fetched_at.isoformat(),
                         "content_hash": page.content_hash,
+                        "previous_hash": page.previous_hash,
+                        "previous_page_id": (
+                            str(page.previous_page_id) if page.previous_page_id else None
+                        ),
+                        "changed": page.changed,
                         "size_bytes": len(raw),
                         "file": rel,
                     },

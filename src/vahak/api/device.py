@@ -24,6 +24,7 @@ from vahak.models import (
     RelayRequest,
 )
 from vahak.services import (
+    alerts,
     bundles,
     commands,
     grants,
@@ -31,6 +32,7 @@ from vahak.services import (
     purges,
     results,
     settings,
+    sinks,
     source_state,
     storage,
     trail,
@@ -205,6 +207,33 @@ async def attempt_result(
         async with state.db.read() as session:
             await source_state.publish(session, state.hub, org_id, outcome.source_id)
         state.hub.publish(org_id, "host", org_id)
+    if outcome.changed_page:
+        await alerts.emit_event(
+            state,
+            org_id,
+            "content_changed",
+            outcome.changed_page,
+            source_id=UUID(outcome.changed_page["source_id"]),
+        )
+    if outcome.blocked_host:
+        await alerts.emit_event(
+            state,
+            org_id,
+            "host_blocked",
+            outcome.blocked_host,
+            source_id=UUID(outcome.blocked_host["source_id"]),
+        )
+    if outcome.completed_job:
+        ev = "job_completed" if outcome.completed_job["status"] == "completed" else "job_failed"
+        await alerts.emit_event(
+            state,
+            org_id,
+            ev,
+            outcome.completed_job,
+            source_id=UUID(outcome.completed_job["source_id"]),
+        )
+        if outcome.completed_job["has_sink"]:
+            await sinks.finalize_job_sink(state, org_id, outcome.job_id)
     if outcome.lost:
         # Raised after the commit, so the page record is kept.
         page_id = outcome.response.page_id
@@ -252,6 +281,7 @@ async def heartbeat(
     org_id, now = caller.device.org_id, utcnow()
     async with state.db.write() as session:
         device = await get_owned(session, Device, org_id, caller.device.id)
+        device.offline_alerted_at = None
         job_id = None
         if body.active_attempt_id:
             job_id = await session.scalar(
@@ -420,8 +450,12 @@ async def upload_page_content(
             session, state, page, raw_bytes, require_destination=True
         )
         job_id = page.job_id
+        job_row = await get_owned(session, Job, org_id, job_id)
+        sink_pending = bool(job_row.completion_sink_pending)
 
     state.hub.publish(org_id, "job", job_id)
+    if sink_pending:
+        await sinks.finalize_job_sink(state, org_id, job_id)
     return PageContentUploadResponse(page_id=page_id, stored_locations=stored, deleted_local=False)
 
 

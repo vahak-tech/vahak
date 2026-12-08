@@ -42,6 +42,9 @@ class Outcome:
     follow_up_job_id: UUID | None = None
     follow_up_nudge: bool = False
     lost: bool = False  # the caller answers 409 after the page has been committed
+    changed_page: dict | None = None
+    blocked_host: dict | None = None
+    completed_job: dict | None = None
 
 
 async def _page_of(session: AsyncSession, org_id: UUID, attempt_id: UUID) -> UUID | None:
@@ -75,7 +78,9 @@ async def _robots_tries(session: AsyncSession, org_id: UUID, target_id: UUID) ->
     )
 
 
-async def _store_page(session: AsyncSession, attempt: Attempt, record: PageRecord) -> UUID:
+async def _store_page(
+    session: AsyncSession, attempt: Attempt, job: Job, record: PageRecord
+) -> tuple[UUID, dict | None]:
     existing = await session.scalar(
         owned(Page, attempt.org_id).where(
             (Page.attempt_id == attempt.id)
@@ -83,7 +88,34 @@ async def _store_page(session: AsyncSession, attempt: Attempt, record: PageRecor
         )
     )
     if existing:
-        return existing.id
+        return existing.id, None
+
+    prev: Page | None = None
+    prev_id: UUID | None = None
+    prev_hash: str | None = None
+    changed: bool | None = None
+    if record.error is None and record.content_hash is not None:
+        prev = await session.scalar(
+            select(Page)
+            .join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id))
+            .where(
+                Page.org_id == attempt.org_id,
+                Job.org_id == attempt.org_id,
+                Job.source_id == job.source_id,
+                Page.url == record.url,
+                Page.error.is_(None),
+                Page.content_hash.is_not(None),
+            )
+            .order_by(Page.fetched_at.desc(), Page.id.desc())
+            .limit(1)
+        )
+        if prev is not None:
+            prev_id = prev.id
+            prev_hash = prev.content_hash
+            changed = record.content_hash != prev.content_hash
+        else:
+            changed = True
+
     page = Page(
         org_id=attempt.org_id,
         job_id=attempt.job_id,
@@ -97,6 +129,9 @@ async def _store_page(session: AsyncSession, attempt: Attempt, record: PageRecor
         fetched_at=record.fetched_at,
         content_hash=record.content_hash,
         size_bytes=record.size_bytes,
+        previous_page_id=prev_id,
+        previous_hash=prev_hash,
+        changed=changed,
     )
     session.add(page)
     await session.flush()
@@ -113,7 +148,21 @@ async def _store_page(session: AsyncSession, attempt: Attempt, record: PageRecor
                 stored_at=record.fetched_at,
             )
         )
-    return page.id
+    changed_info = (
+        {
+            "page_id": str(page.id),
+            "job_id": str(job.id),
+            "source_id": str(job.source_id),
+            "url": page.url,
+            "final_url": page.final_url,
+            "content_hash": page.content_hash,
+            "previous_hash": prev_hash,
+            "previous_page_id": str(prev_id) if prev_id else None,
+        }
+        if prev is not None and changed is True
+        else None
+    )
+    return page.id, changed_info
 
 
 def _record_script_events(session, device, job, target, body) -> None:
@@ -182,18 +231,19 @@ async def apply(
 
     if attempt.status == "lost":
         # Too late to change the attempt, but the work is kept.
-        page_id = (
-            await _store_page(session, attempt, body.page)
-            if body.page
-            else await _page_of(session, device.org_id, attempt.id)
-        )
         lost_job = await get_owned(session, Job, device.org_id, attempt.job_id)
+        changed_page = None
+        if body.page:
+            page_id, changed_page = await _store_page(session, attempt, lost_job, body.page)
+        else:
+            page_id = await _page_of(session, device.org_id, attempt.id)
         return Outcome(
             AttemptResultResponse(
                 page_id=page_id, want_content=await _wants_content(page_id, lost_job)
             ),
             attempt.job_id,
             lost=True,
+            changed_page=changed_page,
         )
     if attempt.status != "running":
         # A repeat gets the same answer and changes nothing.
@@ -266,15 +316,26 @@ async def apply(
         job.last_error = attempt.error
     _record_script_events(session, device, job, target, body)
 
-    page_id = await _store_page(session, attempt, body.page) if body.page and not voided else None
+    prev_status = job.status
+    page_id = None
+    changed_page = None
+    if body.page and not voided:
+        page_id, changed_page = await _store_page(session, attempt, job, body.page)
     await session.flush()
     await rate_limits.refresh_in_flight(session, egress, now)
 
+    blocked_host = None
     if not voided:
         await rate_limits.note_completed(session, hosts, egress, now)
         too_long = (body.retry_after_s or 0) > rate_limits.BLOCK_AFTER_S
         # After a redirect both wait: the one that refused, and the one that leads there.
         if body.signal == Signal.blocked or too_long:
+            blocked_host = {
+                "source_id": str(job.source_id),
+                "job_id": str(job.id),
+                "host": hosts[0],
+                "egress_ip": egress,
+            }
             for name in hosts:
                 await rate_limits.block(session, name, egress)
                 trail.record(
@@ -322,6 +383,19 @@ async def apply(
             follow_up_id, follow_up_nudge = added[0].id, added[1]
     await rate_limits.refresh_in_flight(session, egress, now)
     await jobs.evaluate(session, job)
+    completed_job = None
+    if prev_status != job.status and job.status in (
+        JobStatus.completed.value,
+        JobStatus.partially_completed.value,
+    ):
+        completed_job = {
+            "job_id": str(job.id),
+            "source_id": str(job.source_id),
+            "status": job.status,
+            "total_pages": job.total_pages,
+            "total_failed_urls": job.total_failed_urls,
+            "has_sink": bool(job.completion_sink_pending),
+        }
     if follow_up_id is None and job.status != "aborted":
         child = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
         if child is not None and child.status in ("queued", "running"):
@@ -335,4 +409,7 @@ async def apply(
         source_id=job.source_id if changed else None,
         follow_up_job_id=follow_up_id,
         follow_up_nudge=follow_up_nudge,
+        changed_page=changed_page,
+        blocked_host=blocked_host,
+        completed_job=completed_job,
     )

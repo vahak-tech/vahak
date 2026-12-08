@@ -702,7 +702,12 @@ function Pages({ jobId }: { jobId: string }) {
                   </TableCell>
                   <TableCell className="text-right tabular-nums">{bytes(p.size_bytes)}</TableCell>
                   <TableCell className="mono" title={p.content_hash ?? undefined}>
-                    {p.content_hash ? shortHash(p.content_hash) : "—"}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span>{p.content_hash ? shortHash(p.content_hash) : "—"}</span>
+                      {p.changed === true && p.previous_hash && <StatusBadge value="changed" label="Changed" />}
+                      {p.changed === false && <StatusBadge value="unchanged" label="Same" />}
+                      {p.changed === true && !p.previous_hash && <StatusBadge value="ready" label="New" />}
+                    </div>
                   </TableCell>
                   <TableCell title={absolute(p.fetched_at)}>
                     <Ago value={p.fetched_at} />

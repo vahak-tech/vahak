@@ -52,6 +52,7 @@ class Device(Base):
     pinned_key_fingerprint: Mapped[str | None]
     paired_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
+    offline_alerted_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = created_at()
 
 

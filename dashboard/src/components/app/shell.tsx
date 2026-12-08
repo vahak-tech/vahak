@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { NavLink, Outlet } from "react-router";
 import {
+  Bell,
   KeyRound,
   LayoutDashboard,
   ListChecks,
@@ -74,6 +75,7 @@ const NAV: NavItem[] = [
   { to: "/jobs", label: "Jobs", icon: ListChecks, key: "j", count: "jobs" },
   { to: "/hosts", label: "Hosts", icon: ShieldAlert, key: "h", count: "hosts" },
   { to: "/storage", label: "Storage", icon: HardDrive, key: "t" },
+  { to: "/alerts", label: "Alerts", icon: Bell, key: "a" },
   { to: "/events", label: "Events", icon: ScrollText, key: "e" },
 ];
 

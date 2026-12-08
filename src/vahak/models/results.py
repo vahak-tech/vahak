@@ -16,11 +16,13 @@ class Page(Base):
         tenant_fk("job_id", "jobs"),
         tenant_fk("attempt_id", "attempts"),
         tenant_fk("device_id", "devices"),
+        tenant_fk("previous_page_id", "pages"),
         # Makes sync idempotent.
         UniqueConstraint("device_id", "client_uid"),
         # One stored result per attempt.
         UniqueConstraint("attempt_id"),
         Index(None, "org_id", "job_id", "fetched_at"),
+        Index(None, "org_id", "url", "fetched_at"),
     )
 
     id: Mapped[UUID] = pk()
@@ -36,6 +38,9 @@ class Page(Base):
     fetched_at: Mapped[datetime]
     content_hash: Mapped[str | None]
     size_bytes: Mapped[int | None]
+    previous_page_id: Mapped[UUID | None]
+    previous_hash: Mapped[str | None]
+    changed: Mapped[bool | None]
 
 
 class PageCopy(Base):

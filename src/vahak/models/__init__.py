@@ -1,3 +1,4 @@
+from vahak.models.alerts import AlertChannel, AlertDelivery
 from vahak.models.base import Base
 from vahak.models.devices import Device, DeviceCommand, DeviceToken, Heartbeat, PairingCode
 from vahak.models.identity import AdminSession, Event, InstanceSetting, Org, User
@@ -7,6 +8,7 @@ from vahak.models.work import (
     Attempt,
     Bundle,
     Job,
+    JobSchedule,
     JobTarget,
     RateLimitState,
     Source,
@@ -15,6 +17,8 @@ from vahak.models.work import (
 
 __all__ = [
     "AdminSession",
+    "AlertChannel",
+    "AlertDelivery",
     "Attempt",
     "Base",
     "Bundle",
@@ -26,6 +30,7 @@ __all__ = [
     "Heartbeat",
     "InstanceSetting",
     "Job",
+    "JobSchedule",
     "JobTarget",
     "Org",
     "Page",

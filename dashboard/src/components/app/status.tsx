@@ -37,6 +37,9 @@ const TONES: Record<string, Tone> = {
   device: "idle",
   s3: "good",
   server: "good",
+  changed: "warn",
+  unchanged: "idle",
+  sent: "good",
 };
 
 const STYLES: Record<Tone, string> = {
