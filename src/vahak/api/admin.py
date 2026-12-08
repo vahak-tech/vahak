@@ -18,6 +18,7 @@ from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError, not_found
 from vahak.auth import sessions
+from vahak.commercial import alerts, mcp, require_feature
 from vahak.ids import new_id, utcnow
 from vahak.models import (
     AlertChannel,
@@ -42,12 +43,10 @@ from vahak.models import (
     StorageTarget,
 )
 from vahak.services import (
-    alerts,
     bundles,
     commands,
     exports,
     jobs,
-    mcp,
     pairing,
     purges,
     rate_limits,
@@ -1767,10 +1766,13 @@ async def delete_schedule(schedule_id: UUID, request: Request, who: Admin = Who)
     return Response(status_code=204)
 
 
-# --- alerts ------------------------------------------------------------------
+# --- alerts (Pro+) -----------------------------------------------------------
+
+ProAlerts = Depends(require_feature("alerts_webhooks"))
+ProMcp = Depends(require_feature("mcp_server"))
 
 
-@router.get("/alerts")
+@router.get("/alerts", dependencies=[ProAlerts])
 async def list_alerts(request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         rows = list(
@@ -1781,7 +1783,7 @@ async def list_alerts(request: Request, who: Admin = Who):
         return {"alerts": [views.alert_channel(r) for r in rows]}
 
 
-@router.post("/alerts", status_code=201)
+@router.post("/alerts", status_code=201, dependencies=[ProAlerts])
 async def create_alert(body: NewAlertChannel, request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.write() as session:
@@ -1814,7 +1816,7 @@ async def create_alert(body: NewAlertChannel, request: Request, who: Admin = Who
     return view
 
 
-@router.get("/alerts/{channel_id}")
+@router.get("/alerts/{channel_id}", dependencies=[ProAlerts])
 async def get_alert(channel_id: UUID, request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         row = await get_owned(session, AlertChannel, who.org_id, channel_id)
@@ -1832,7 +1834,7 @@ async def get_alert(channel_id: UUID, request: Request, who: Admin = Who):
         }
 
 
-@router.patch("/alerts/{channel_id}")
+@router.patch("/alerts/{channel_id}", dependencies=[ProAlerts])
 async def patch_alert(
     channel_id: UUID, body: AlertChannelChange, request: Request, who: Admin = Who
 ):
@@ -1866,7 +1868,7 @@ async def patch_alert(
     return view
 
 
-@router.post("/alerts/{channel_id}/test")
+@router.post("/alerts/{channel_id}/test", dependencies=[ProAlerts])
 async def test_alert_channel(channel_id: UUID, request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.read() as session:
@@ -1881,7 +1883,7 @@ async def test_alert_channel(channel_id: UUID, request: Request, who: Admin = Wh
     return {"delivery": views.alert_delivery(deliveries[0]) if deliveries else None}
 
 
-@router.delete("/alerts/{channel_id}", status_code=204)
+@router.delete("/alerts/{channel_id}", status_code=204, dependencies=[ProAlerts])
 async def delete_alert(channel_id: UUID, request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.write() as session:
@@ -1898,7 +1900,7 @@ async def delete_alert(channel_id: UUID, request: Request, who: Admin = Who):
 # --- MCP HTTP endpoint -------------------------------------------------------
 
 
-@router.post("/mcp")
+@router.post("/mcp", dependencies=[ProMcp])
 async def mcp_rpc(body: dict[str, Any], request: Request, who: Admin = Who):
     state = app_state(request)
     resp = await mcp.handle_message(

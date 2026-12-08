@@ -1,13 +1,22 @@
 """Two organisations/workspaces on one server: neither can see or touch the other."""
 
+import base64
+import dataclasses
 import json
+from datetime import datetime, timezone
+from uuid import uuid4
 
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from server_helpers import PASSWORD, V1, FakeVahan, client_for, identity, sign_in
 
 from vahak.api import admin as admin_api
 from vahak.app import create_app
 from vahak.auth.passwords import hash_password
+from vahak.commercial.keys import sign_license
+from vahak.commercial.models import LicenseClaims
+from vahak.commercial.store import install_license
 from vahak.models import Org, User
 
 MARK = "orgasecret"
@@ -23,9 +32,27 @@ async def pair(app, boss, name, ip):
 
 @pytest.fixture
 async def two_orgs(config):
-    app = create_app(config)
+    priv = Ed25519PrivateKey.generate()
+    pub = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii")
+    cfg = dataclasses.replace(config, license_public_key=pub)
+    app = create_app(cfg)
     state = app.state.vahak
     async with state.db.write() as session:
+        token = sign_license(
+            priv,
+            LicenseClaims(
+                license_id=uuid4(),
+                edition="pro",
+                holder="IsoTest",
+                email="iso@example.test",
+                seats=1,
+                lifetime=True,
+                issued_at=datetime.now(timezone.utc),
+            ),
+        )
+        await install_license(session, cfg, token)
         for letter in ("a", "b"):
             org = Org(name=letter)
             session.add(org)

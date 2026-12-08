@@ -11,6 +11,7 @@ from vahak.api import deps
 from vahak.api.deps import Caller, app_state
 from vahak.api.errors import ApiError, not_found, too_many
 from vahak.api.netutil import egress_key
+from vahak.commercial import alerts
 from vahak.ids import utcnow
 from vahak.models import (
     Attempt,
@@ -24,7 +25,6 @@ from vahak.models import (
     RelayRequest,
 )
 from vahak.services import (
-    alerts,
     bundles,
     commands,
     grants,

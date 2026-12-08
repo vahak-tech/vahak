@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from vahak.commercial import alerts
 from vahak.ids import utcnow
 from vahak.models import (
     AdminSession,
@@ -24,7 +25,6 @@ from vahak.models import (
     SourceRateLimit,
 )
 from vahak.services import (
-    alerts,
     commands,
     jobs,
     rate_limits,

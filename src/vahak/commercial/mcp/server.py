@@ -1,4 +1,4 @@
-"""Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio and HTTP."""
+"""Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio and HTTP (Pro feature)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ from uuid import UUID
 from vahak import __version__
 from vahak.api import views
 from vahak.api.errors import ApiError
+from vahak.commercial.keys import LicenseError
+from vahak.commercial.store import current_entitlements
 from vahak.config import Config
 from vahak.ids import utcnow
 from vahak.models import (
@@ -570,6 +572,12 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
     state = AppState.open(config)
     try:
         async with state.db.read() as session:
+            ent = await current_entitlements(session, config)
+            if not ent.features.mcp_server:
+                raise LicenseError(
+                    "MCP server requires an active Vahak Pro, Team, or Enterprise license "
+                    f"(current: {ent.edition}, {ent.status})."
+                )
             target_org = org_id or UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
         for raw_line in sys.stdin:
             line = raw_line.strip()

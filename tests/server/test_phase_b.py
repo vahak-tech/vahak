@@ -2,21 +2,55 @@
 
 from __future__ import annotations
 
+import base64
+import dataclasses
 import hashlib
 import hmac
 import json
 from datetime import datetime, timedelta, timezone
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from typer.testing import CliRunner
 
 from vahak import setup
 from vahak.auth.passwords import hash_password
+from vahak.cli import app as cli_app
+from vahak.commercial import alerts as alert_svc
+from vahak.commercial import mcp
+from vahak.commercial.keys import LicenseError, sign_license
+from vahak.commercial.mcp import server as mcp_server
+from vahak.commercial.models import LicenseClaims
+from vahak.config import Config
 from vahak.ids import utcnow
 from vahak.models import User
-from vahak.services import cron, mcp
+from vahak.services import cron
 from vahak.tasks import reaper
+
+
+async def _enable_pro_license(admin, state) -> None:
+    priv = Ed25519PrivateKey.generate()
+    pub = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii")
+    state.config = dataclasses.replace(state.config, license_public_key=pub)
+    token = sign_license(
+        priv,
+        LicenseClaims(
+            license_id=uuid4(),
+            edition="pro",
+            holder="PhaseB Test",
+            email="pro@example.test",
+            seats=1,
+            lifetime=True,
+            issued_at=datetime.now(timezone.utc),
+        ),
+    )
+    res = await admin.put("/api/license", json={"license_key": token})
+    assert res.status_code == 200, res.text
 
 
 def test_cron_parser_handles_ranges_steps_aliases_and_dow():
@@ -160,6 +194,24 @@ async def test_content_hash_delta_detection_and_alerts_and_sinks(
         return httpx.Response(200)
 
     state.s3_transport = httpx.MockTransport(s3_handler)
+
+    # Unlicensed Community server blocks /api/alerts* with 403 license_required.
+    unlicensed_list = await admin.get("/api/alerts")
+    assert unlicensed_list.status_code == 403
+    assert unlicensed_list.json()["error"]["code"] == "license_required"
+    unlicensed_create = await admin.post(
+        "/api/alerts",
+        json={
+            "name": "Gated",
+            "kind": "webhook",
+            "events": ["content_changed"],
+            "endpoint_url": "https://hooks.example.com/gated",
+        },
+    )
+    assert unlicensed_create.status_code == 403
+    assert unlicensed_create.json()["error"]["code"] == "license_required"
+
+    await _enable_pro_license(admin, state)
 
     # SSRF guard still blocks loopback webhooks by default when ALLOW_PRIVATE_STORAGE is off.
     blocked_alert = await admin.post(
@@ -340,16 +392,26 @@ async def test_content_hash_delta_detection_and_alerts_and_sinks(
     await reaper.run_once(state, now=utcnow() + timedelta(minutes=6))
     assert len([w for w in received_webhooks if w[2]["event"] == "device_offline"]) == 1
 
-    # Verify HMAC verification formula matches alerts.sign_payload.
+    # Verify HMAC verification formula matches commercial.alerts.sign_payload.
     raw_test = json.dumps({"hello": "world"}).encode("utf-8")
     expected = "sha256=" + hmac.new(b"k", raw_test, hashlib.sha256).hexdigest()
-    from vahak.services import alerts as alert_svc
-
     assert alert_svc.sign_payload("k", raw_test) == expected
     _ = g_block
 
 
-async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, state):
+async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, monkeypatch, state):
+    # Unlicensed blocks both HTTP /api/mcp and `vahak mcp` CLI.
+    unlicensed_mcp = await admin.post(
+        "/api/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "initialize"}
+    )
+    assert unlicensed_mcp.status_code == 403
+    assert unlicensed_mcp.json()["error"]["code"] == "license_required"
+
+    with pytest.raises(LicenseError, match="MCP server requires an active Vahak Pro"):
+        await mcp_server._serve_stdio_async(state.config, None)
+
+    await _enable_pro_license(admin, state)
+
     source = (
         await admin.post(
             "/api/sources", json={"name": "MCPSrc", "base_url": "https://mcp.example.com"}
@@ -431,4 +493,11 @@ async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, state):
             read_only=True,
         )
         assert blocked["result"]["isError"] is True
-    _ = setup, make_vahan, UUID
+    _ = make_vahan, monkeypatch, setup, UUID
+
+
+def test_cli_mcp_requires_pro_license(monkeypatch, config):
+    monkeypatch.setattr(Config, "from_env", classmethod(lambda cls: config))
+    cli_res = CliRunner().invoke(cli_app, ["mcp"])
+    assert cli_res.exit_code == 1
+    assert "MCP server requires an active Vahak Pro" in cli_res.output

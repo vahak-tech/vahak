@@ -8,10 +8,11 @@ import typer
 
 from vahak import commercial, setup, signing
 from vahak.auth.passwords import RULE
+from vahak.commercial import mcp
 from vahak.commercial.keys import LicenseError
 from vahak.config import Config
 from vahak.db import Database
-from vahak.services import mcp, settings
+from vahak.services import settings
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -276,10 +277,9 @@ def run_mcp(
 
     try:
         parsed_org = UUID(org_id) if org_id else None
-    except ValueError as problem:
+        mcp.serve_stdio(Config.from_env(), org_id=parsed_org)
+    except (ValueError, LicenseError) as problem:
         _fail(problem)
-        return
-    mcp.serve_stdio(Config.from_env(), org_id=parsed_org)
 
 
 @license_app.command("install")

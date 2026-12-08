@@ -1,4 +1,4 @@
-"""Outbound alerts and signed webhook deliveries (webhook, Slack, Discord, email)."""
+"""Outbound alerts and signed webhook deliveries (Pro feature)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError
+from vahak.commercial.store import current_entitlements
 from vahak.ids import new_id, utcnow
 from vahak.models import AlertChannel, AlertDelivery, Source
 from vahak.models.alerts import ALERT_EVENTS, ALERT_KINDS
@@ -265,9 +266,12 @@ async def emit_event(
     source_id: UUID | None = None,
     channel_id: UUID | None = None,
 ) -> list[AlertDelivery]:
-    """Dispatch an alert event to matching enabled channels without holding DB locks over HTTP."""
+    """Dispatch an alert event to matching enabled channels when Pro+ licensed."""
     targets: list[tuple[UUID, str, str | None, str | None, dict[str, Any]]] = []
     async with state.db.read() as session:
+        ent = await current_entitlements(session, state.config)
+        if not ent.features.alerts_webhooks:
+            return []
         allow_private = bool(await settings.get(session, settings.ALLOW_PRIVATE_STORAGE))
         query = owned(AlertChannel, org_id)
         if channel_id is not None:

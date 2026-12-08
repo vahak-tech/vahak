@@ -1,8 +1,10 @@
 import { useState, type FormEvent } from "react";
-import { Plus, Send, Trash2 } from "lucide-react";
+import { Link } from "react-router";
+import { KeyRound, Plus, Send, Trash2 } from "lucide-react";
 import { Ago, WriteButton, useAction } from "@/components/app/helpers";
 import { EmptyState, ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { StatusBadge } from "@/components/app/status";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -20,7 +22,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, errorText, type AlertChannel, type Source } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
-import { useReadOnly } from "@/lib/session";
+import { useReadOnly, useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { words } from "@/lib/utils";
 
@@ -33,20 +35,23 @@ const ALL_EVENTS = [
 ];
 
 export function Alerts() {
+  const { me } = useSession();
   const readOnly = useReadOnly();
+  const licensed = Boolean(me.entitlements?.features.alerts_webhooks);
   const [creating, setCreating] = useState(false);
   const { busy, run } = useAction();
 
   const { data, error, loading, reload } = useQuery(
     "alerts-page",
     async () => {
+      if (!licensed) return { alerts: [], sources: [] };
       const [alertsRes, sourcesRes] = await Promise.all([
         api<{ alerts: AlertChannel[] }>("GET", "/alerts"),
         api<{ sources: Source[] }>("GET", "/sources"),
       ]);
       return { alerts: alertsRes.alerts, sources: sourcesRes.sources };
     },
-    { on: isType("alert", "source") },
+    { on: isType("alert", "source", "license") },
   );
 
   return (
@@ -55,7 +60,8 @@ export function Alerts() {
         title="Alerts & Webhooks"
         description="Send signed webhooks, Slack/Discord messages, or email alerts when content changes, jobs end, hosts block, or devices drop offline."
         actions={
-          !readOnly && (
+          !readOnly &&
+          licensed && (
             <WriteButton onClick={() => setCreating(true)}>
               <Plus /> Add alert channel
             </WriteButton>
@@ -63,11 +69,25 @@ export function Alerts() {
         }
       />
 
-      {error && !data && <ErrorState error={error} retry={reload} />}
-      {loading && !data && <LoadingRows />}
+      {!licensed ? (
+        <Alert>
+          <KeyRound />
+          <AlertTitle>Pro feature — signed webhooks, Slack, Discord & email alerts</AlertTitle>
+          <AlertDescription>
+            Outbound alert channels require a Vahak Pro, Team, or Enterprise license. Core jobs,
+            Vahans, S3 offload, exports, and purges remain free in Community ($0).{" "}
+            <Link to="/license" className="underline underline-offset-4">
+              Manage license
+            </Link>
+          </AlertDescription>
+        </Alert>
+      ) : (
+        <>
+          {error && !data && <ErrorState error={error} retry={reload} />}
+          {loading && !data && <LoadingRows />}
 
-      {data && (
-        <Section title="Configured channels">
+          {data && (
+            <Section title="Configured channels">
           {data.alerts.length === 0 ? (
             <EmptyState title="No alert channels yet">
               Add a webhook, Slack, Discord, or SMTP email channel to react automatically when pipelines run.
@@ -156,7 +176,9 @@ export function Alerts() {
               </TableBody>
             </Table>
           )}
-        </Section>
+            </Section>
+          )}
+        </>
       )}
 
       <NewAlertDialog

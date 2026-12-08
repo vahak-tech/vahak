@@ -10,9 +10,10 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError
+from vahak.commercial import alerts
 from vahak.ids import new_id, utcnow
 from vahak.models import Export, Job, Page, PageCopy
-from vahak.services import alerts, exports, settings, trail
+from vahak.services import exports, settings, trail
 from vahak.services.access import get_owned, owned
 from vahak.state import AppState
 from vahak_protocol.common import JobStatus
