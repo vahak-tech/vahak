@@ -689,6 +689,7 @@ function StorageSection({
 function StartJobSection({ source }: { source: Source }) {
   const navigate = useNavigate();
   const [text, setText] = useState("");
+  const [paramsText, setParamsText] = useState("");
   const [now, setNow] = useState(true);
   const [problems, setProblems] = useState<string[]>([]);
   const { busy, run } = useAction();
@@ -698,9 +699,28 @@ function StartJobSection({ source }: { source: Source }) {
   async function submit(event: FormEvent) {
     event.preventDefault();
     setProblems([]);
+    let parameters: Record<string, unknown> | undefined;
+    if (paramsText.trim()) {
+      try {
+        const parsed = JSON.parse(paramsText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setProblems(["Parameters must be a JSON object."]);
+          return;
+        }
+        parameters = parsed as Record<string, unknown>;
+      } catch {
+        setProblems(["Parameters must be valid JSON."]);
+        return;
+      }
+    }
     const job = await run(async () => {
       try {
-        return await api<Job>("POST", "/jobs", { source_id: source.id, urls, start: now });
+        return await api<Job>("POST", "/jobs", {
+          source_id: source.id,
+          urls,
+          start: now,
+          ...(parameters ? { parameters } : {}),
+        });
       } catch (problem) {
         const fields = fieldProblems(problem);
         if (fields.length) setProblems(fields);
@@ -725,6 +745,20 @@ function StartJobSection({ source }: { source: Source }) {
           className="min-h-28 font-mono text-xs"
           disabled={!source.instruction}
         />
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="job-parameters" className="text-xs text-muted-foreground">
+            Run parameter overrides (optional JSON object merged over source parameters)
+          </Label>
+          <Textarea
+            id="job-parameters"
+            value={paramsText}
+            onChange={(e) => setParamsText(e.target.value)}
+            placeholder='{"page": 1}'
+            spellCheck={false}
+            className="min-h-14 font-mono text-xs"
+            disabled={!source.instruction}
+          />
+        </div>
         {problems.map((p) => (
           <p key={p} role="alert" className="text-sm text-bad">
             {p}

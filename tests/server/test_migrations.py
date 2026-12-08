@@ -29,7 +29,17 @@ def test_migrations_in_order():
     config = AlembicConfig()
     config.set_main_option("script_location", str(SCRIPTS))
     revisions = [r.revision for r in ScriptDirectory.from_config(config).walk_revisions()]
-    assert revisions[::-1] == ["0001", "0002", "0003", "0004", "0005", "0006", "0007", "0008"]
+    assert revisions[::-1] == [
+        "0001",
+        "0002",
+        "0003",
+        "0004",
+        "0005",
+        "0006",
+        "0007",
+        "0008",
+        "0009",
+    ]
 
 
 def test_downgrade_and_upgrade_again(tmp_path):

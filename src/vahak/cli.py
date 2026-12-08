@@ -194,6 +194,32 @@ def keys_install(public_key: str = typer.Argument(..., help="Base64 of the 32-by
     typer.echo(f"Installed. Fingerprint: {fingerprint}")
 
 
+@keys_app.command("rotate")
+def keys_rotate(
+    old_key: Path = typer.Option(None, "--old-key", help="Current private key to sign the swap."),
+    new_public: str | None = typer.Option(
+        None, "--new-public", help="Base64 of the replacement 32-byte public key."
+    ),
+    new_key_out: Path | None = typer.Option(
+        None, "--new-key-out", help="Generate and write a replacement private key to this path."
+    ),
+) -> None:
+    """Rotate the pilot key cleanly; connected devices verify the signature and re-pin."""
+    config = Config.from_env()
+    try:
+        fingerprint, queued = setup.run(
+            signing.rotate_key(
+                config,
+                old_key or signing.default_key_path(config),
+                new_public_key=new_public,
+                new_key_out=new_key_out,
+            )
+        )
+    except (signing.SigningError, ValueError) as problem:
+        _fail(problem)
+    typer.echo(f"Rotated. New fingerprint: {fingerprint} (queued for {queued} device(s))")
+
+
 @bundle_app.command("sign")
 def bundle_sign(
     folder: Path = typer.Argument(..., exists=True, file_okay=False, help="Has manifest.json."),

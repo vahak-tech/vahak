@@ -15,6 +15,7 @@ from vahak.services.access import get_owned, owned
 from vahak.services.rate_limits import SLOT_LIFE, RateMemory
 from vahak.services.source_state import source_rules, wire_rules
 from vahak.services.urls import host_of
+from vahak_protocol.common import BlockPolicy
 from vahak_protocol.errors import ErrorCode
 from vahak_protocol.jobs import Grant, GrantAttempt, GrantJob, GrantSource, NextAttemptRequest
 from vahak_protocol.sandbox import BundleRef
@@ -145,8 +146,8 @@ async def _candidate_jobs(
     session: AsyncSession,
     device: Device,
     request: NextAttemptRequest,
-) -> list[Job]:
-    """Assignment: stay on the current job while it has pending endpoints."""
+) -> tuple[list[Job], Job | None]:
+    """Assignment: prioritize assigned job; allow fallback when blocked per block_policy."""
     base = owned(Job, device.org_id).where(
         Job.status.in_(("queued", "running")),
         select(JobTarget.id)
@@ -160,18 +161,19 @@ async def _candidate_jobs(
     base = base.where(Job.instruction.is_not(None))
     if request.job_id:
         await get_owned(session, Job, device.org_id, request.job_id)
-        return await _filter_capable(
+        found = await _filter_capable(
             session, device, list(await session.scalars(base.where(Job.id == request.job_id)))
         )
-    if device.assigned_job_id:
-        assigned = await session.scalar(base.where(Job.id == device.assigned_job_id))
-        if assigned and await _filter_capable(session, device, [assigned]):
-            # A blocked or busy job is waited for. Moving to another source is routing,
-            # which is cut unless Gate 2 is met early.
-            return [assigned]
-    return await _filter_capable(
+        return found, None
+    all_jobs = await _filter_capable(
         session, device, list(await session.scalars(base.order_by(Job.queued_at, Job.id)))
     )
+    if device.assigned_job_id:
+        assigned = next((j for j in all_jobs if j.id == device.assigned_job_id), None)
+        if assigned is not None:
+            ordered = [assigned] + [j for j in all_jobs if j.id != assigned.id]
+            return ordered, assigned
+    return all_jobs, None
 
 
 async def next_attempt(
@@ -216,10 +218,23 @@ async def next_attempt(
     if device.paused:
         return NoGrant(IDLE_RETRY_MS)
 
-    jobs = await _candidate_jobs(session, device, request)
+    jobs, assigned = await _candidate_jobs(session, device, request)
+    assigned_source = (
+        await get_owned(session, Source, device.org_id, assigned.source_id)
+        if assigned is not None
+        else None
+    )
     in_flight = await rate_limits.live_hosts(session, egress, now)
     retry_after: list[int] = []
     for job in jobs:
+        if (
+            assigned is not None
+            and assigned_source is not None
+            and job.id != assigned.id
+            and assigned_source.block_policy == BlockPolicy.other_source.value
+            and job.source_id == assigned.source_id
+        ):
+            continue
         rules_rows = await source_rules(session, device.org_id, job.source_id)
         targets = await session.scalars(
             owned(JobTarget, device.org_id)
@@ -254,6 +269,11 @@ async def next_attempt(
             if claimed.rowcount != 1:
                 continue
             return await _create(session, memory, device, job, target, host, egress, start_at, now)
+        if assigned is not None and job.id == assigned.id:
+            blocked = any(d.reason in ("blocked", "backoff") for d in decisions.values())
+            policy = assigned_source.block_policy if assigned_source else BlockPolicy.auto.value
+            if not blocked or policy == BlockPolicy.pause.value:
+                break
     return NoGrant(min(retry_after) if retry_after else IDLE_RETRY_MS)
 
 

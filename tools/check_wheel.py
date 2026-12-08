@@ -17,7 +17,7 @@ import vahak.app, vahak.cli
 package = Path(vahak.app.__file__).parent
 assert (package / "services" / "data" / "public_suffix_list.dat").is_file()
 assert (package / "dashboard" / "static" / "index.html").is_file(), "build the dashboard first"
-assert len(list((package / "migrations" / "versions").glob("0*.py"))) == 8
+assert len(list((package / "migrations" / "versions").glob("0*.py"))) == 9
 """
 
 

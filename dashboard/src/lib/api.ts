@@ -30,6 +30,7 @@ export type Device = {
   created_at: string;
   owner: Owner;
   capabilities: Record<string, unknown>;
+  assigned_job_id: string | null;
   current: { attempt_id: string; job_id: string; url: string } | null;
 };
 
@@ -62,6 +63,7 @@ export type Job = {
   source_name: string;
   parent_job_id: string | null;
   start_mode: "after_endpoints" | "as_they_arrive";
+  parameters?: Record<string, unknown>;
   status: string;
   counts: Record<string, number>;
   total_pages: number;

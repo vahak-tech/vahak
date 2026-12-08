@@ -249,6 +249,14 @@ export function JobDetail() {
         </div>
       </div>
 
+      {job.parameters && Object.keys(job.parameters).length > 0 && (
+        <Section title="Run parameters">
+          <pre className="mono overflow-x-auto rounded-md bg-muted px-3 py-2 text-xs">
+            {JSON.stringify(job.parameters, null, 2)}
+          </pre>
+        </Section>
+      )}
+
       {job.attempts.length > 0 && (
         <Section
           title="Pace"

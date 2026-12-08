@@ -60,9 +60,7 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         return
     if tally.get("pending", 0) or tally.get("running", 0):
         if job.status != JobStatus.paused.value:
-            job.status = (
-                JobStatus.running if job.started_at else JobStatus.queued
-            ).value
+            job.status = (JobStatus.running if job.started_at else JobStatus.queued).value
         return
     done = (
         JobStatus.partially_completed
@@ -73,9 +71,7 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         await _finish(session, job, done)
 
 
-async def _maybe_start_follow_up(
-    session: AsyncSession, parent: Job, follow_up: Job
-) -> bool:
+async def _maybe_start_follow_up(session: AsyncSession, parent: Job, follow_up: Job) -> bool:
     if (
         follow_up.requested_by_user_id is None
         or follow_up.status != JobStatus.prepared.value
@@ -88,8 +84,7 @@ async def _maybe_start_follow_up(
         return True
     if (
         follow_up.start_mode == StartMode.after_endpoints.value
-        and parent.status
-        in (JobStatus.completed.value, JobStatus.partially_completed.value)
+        and parent.status in (JobStatus.completed.value, JobStatus.partially_completed.value)
         and parent.total_pages > 0
     ):
         await start_job(session, follow_up)
@@ -108,11 +103,19 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
         source.total_runs += 1
     source.last_run_at, source.last_run_status = utcnow(), status
     if status != JobStatus.aborted.value and job.total_pages > 0:
-        follow_up = await session.scalar(
-            owned(Job, job.org_id).where(Job.parent_job_id == job.id)
-        )
+        follow_up = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
         if follow_up is not None:
             await _maybe_start_follow_up(session, job, follow_up)
+
+
+def _effective_instruction(
+    instruction: dict | None, parameters: dict | None
+) -> tuple[dict | None, dict]:
+    params = dict(parameters or {})
+    if instruction is None:
+        return None, params
+    merged = {**(instruction.get("params") or {}), **params}
+    return {**instruction, "params": merged}, params
 
 
 async def create(
@@ -125,6 +128,7 @@ async def create(
     start: bool,
     parent_job_id: UUID | None = None,
     start_mode: StartMode = StartMode.after_endpoints,
+    parameters: dict | None = None,
 ) -> Job:
     source = await get_owned(session, Source, org_id, source_id)
     if source.archived_at:
@@ -136,9 +140,7 @@ async def create(
                 ErrorCode.conflict,
                 "A follow-up job must belong to the same source as its parent.",
             )
-        existing = await session.scalar(
-            owned(Job, org_id).where(Job.parent_job_id == parent.id)
-        )
+        existing = await session.scalar(owned(Job, org_id).where(Job.parent_job_id == parent.id))
         if existing is not None:
             if (
                 existing.requested_by_user_id is not None
@@ -147,6 +149,10 @@ async def create(
                 raise _conflict("This job already has a follow-up job.", parent)
             existing.requested_by_user_id = user_id
             existing.start_mode = start_mode.value
+            if parameters is not None:
+                eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
+                existing.instruction = eff_instr
+                existing.parameters = eff_params
             cleaned = clean_urls(urls) if urls else []
             if cleaned:
                 await add_targets(session, existing, cleaned)
@@ -158,16 +164,18 @@ async def create(
     elif not urls:
         raise ApiError(ErrorCode.invalid_request, "Give at least one endpoint URL.")
     urls = clean_urls(urls) if urls else []
-    # The instruction is a bundle reference, copied from the source's default.
+    eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
+    # The instruction is a bundle reference, copied from the source's default with job overrides.
     job = Job(
         org_id=org_id,
         source_id=source_id,
         parent_job_id=parent_job_id,
         requested_by_user_id=user_id,
-        instruction=source.instruction,
+        instruction=eff_instr,
         instruction_version=source.instruction_version,
         bundle_id=UUID(source.instruction["bundle_id"]) if source.instruction else None,
         start_mode=start_mode.value,
+        parameters=eff_params,
     )
     session.add(job)
     await session.flush()
@@ -185,12 +193,20 @@ async def configure(
     *,
     start_mode: StartMode | None = None,
     approve: bool | None = None,
+    parameters: dict | None = None,
 ) -> Job:
     if job.status != JobStatus.prepared.value:
         raise _conflict("Only a prepared job can be changed.", job)
     if start_mode is not None:
         job.start_mode = start_mode.value
-    if approve or start_mode is not None:
+    if parameters is not None:
+        source = await get_owned(session, Source, job.org_id, job.source_id)
+        base_instr = source.instruction if source.instruction else job.instruction
+        eff_instr, eff_params = _effective_instruction(base_instr, parameters)
+        job.parameters = eff_params
+        if eff_instr is not None:
+            job.instruction = eff_instr
+    if approve or start_mode is not None or parameters is not None:
         job.requested_by_user_id = job.requested_by_user_id or user_id
     if job.parent_job_id is not None:
         parent = await get_owned(session, Job, job.org_id, job.parent_job_id)
@@ -276,9 +292,7 @@ async def add_targets(session: AsyncSession, job: Job, urls: list[str]) -> int:
         raise _conflict("An aborted job takes no new endpoints.", job)
     existing = set(
         await session.scalars(
-            select(JobTarget.url).where(
-                JobTarget.org_id == job.org_id, JobTarget.job_id == job.id
-            )
+            select(JobTarget.url).where(JobTarget.org_id == job.org_id, JobTarget.job_id == job.id)
         )
     )
     fresh = [u for u in clean_urls(urls) if u not in existing]
@@ -341,9 +355,7 @@ async def abort(session: AsyncSession, job: Job, user_id: UUID) -> list:
         target.status = "ignored"
     await _finish(session, job, JobStatus.aborted.value)
     running = await session.scalars(
-        owned(Attempt, job.org_id).where(
-            Attempt.job_id == job.id, Attempt.status == "running"
-        )
+        owned(Attempt, job.org_id).where(Attempt.job_id == job.id, Attempt.status == "running")
     )
     sent = [
         commands.create(
@@ -380,9 +392,7 @@ async def _chosen(
     )
     if target_ids is not None:
         query = query.where(JobTarget.id.in_(target_ids))
-    return list(
-        await session.scalars(query.order_by(JobTarget.created_at, JobTarget.id))
-    )
+    return list(await session.scalars(query.order_by(JobTarget.created_at, JobTarget.id)))
 
 
 async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
@@ -400,9 +410,7 @@ async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) 
     return len(targets)
 
 
-async def ignore_failed(
-    session: AsyncSession, job: Job, target_ids: list[UUID] | None
-) -> int:
+async def ignore_failed(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
     statuses = ("failed",) if target_ids is None else ("failed", "blocked")
     targets = await _chosen(session, job, statuses, target_ids)
     for target in targets:

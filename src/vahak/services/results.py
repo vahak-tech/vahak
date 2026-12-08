@@ -13,6 +13,7 @@ from vahak.services import jobs, rate_limits, trail
 from vahak.services.access import get_owned, owned
 from vahak.services.rate_limits import RateMemory
 from vahak.services.urls import host_of
+from vahak_protocol.common import BlockPolicy, JobStatus
 from vahak_protocol.jobs import (
     ERROR_BUNDLE_REJECTED,
     ERROR_EXTRA_NAVIGATION,
@@ -287,6 +288,24 @@ async def apply(
                     host=name,
                     egress_ip=egress,
                 )
+            source = await get_owned(session, Source, device.org_id, job.source_id)
+            if source.block_policy == BlockPolicy.pause.value:
+                dev = await get_owned(session, Device, device.org_id, device.id)
+                if dev.assigned_job_id == job.id:
+                    dev.assigned_job_id = None
+                if job.status in (JobStatus.queued.value, JobStatus.running.value):
+                    await jobs.pause(session, job)
+                    trail.record(
+                        session,
+                        device.org_id,
+                        "job_paused_by_policy",
+                        actor_type="device",
+                        actor_id=device.id,
+                        object_type="job",
+                        object_id=job.id,
+                        host=hosts[0],
+                        egress_ip=egress,
+                    )
             changed = True
         elif body.signal == Signal.rate_limited or body.http_status in REFUSALS:
             for name in hosts:

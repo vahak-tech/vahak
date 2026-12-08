@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
+from vahak import signing
 from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError, not_found
@@ -53,7 +54,14 @@ from vahak.services.access import get_owned, owned
 from vahak.services.nudge import job_available
 from vahak.services.psl import registrable_domain, to_ascii
 from vahak.services.urls import check_url, host_of
-from vahak_protocol.common import BlockPolicy, CommandType, Scope, StartMode, StorageMode
+from vahak_protocol.common import (
+    BlockPolicy,
+    CommandType,
+    Scope,
+    StartMode,
+    StorageMode,
+    UtcDatetime,
+)
 from vahak_protocol.errors import ErrorCode
 from vahak_protocol.relay import FetchPagePayload
 from vahak_protocol.sandbox import BUNDLE_SIGNATURE_HEADER, BundleRef
@@ -154,11 +162,24 @@ class NewJob(Strict):
     start: bool = True
     parent_job_id: UUID | None = None
     start_mode: StartMode = StartMode.after_endpoints
+    parameters: dict | None = None
 
 
 class JobChange(Strict):
     start_mode: StartMode | None = None
     approve: bool | None = None
+    parameters: dict | None = None
+
+
+class DeviceChange(Strict):
+    name: str | None = Field(default=None, min_length=1, max_length=100)
+    assigned_job_id: UUID | None = None
+
+
+class RotatePilotKeyInput(Strict):
+    new_public_key: str = Field(min_length=1, max_length=128)
+    signature: str = Field(min_length=1, max_length=256)
+    issued_at: UtcDatetime
 
 
 class NewTargets(Strict):
@@ -320,6 +341,83 @@ async def get_device(device_id: UUID, request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         row = await get_owned(session, Device, who.org_id, device_id)
         return (await _device_views(request, session, who.org_id, [row]))[0]
+
+
+@router.patch("/devices/{device_id}")
+async def patch_device(device_id: UUID, body: DeviceChange, request: Request, who: Admin = Who):
+    state = app_state(request)
+    changed = False
+    nudge = False
+    async with state.db.write() as session:
+        row = await get_owned(session, Device, who.org_id, device_id)
+        if body.name is not None:
+            clean = body.name.strip()
+            if not clean:
+                raise ApiError("invalid_request", "Device name cannot be empty.", status=400)
+            if clean != row.name:
+                row.name = clean
+                changed = True
+        if "assigned_job_id" in body.model_fields_set:
+            if body.assigned_job_id is None:
+                if row.assigned_job_id is not None:
+                    row.assigned_job_id = None
+                    changed = True
+            else:
+                if row.status != "paired":
+                    raise ApiError(
+                        "conflict",
+                        "Only paired devices can be assigned to a job.",
+                        status=409,
+                        details={"state": row.status},
+                    )
+                job_row = await get_owned(session, Job, who.org_id, body.assigned_job_id)
+                if job_row.status not in ("prepared", "queued", "running", "paused"):
+                    raise ApiError(
+                        "conflict",
+                        f"A {job_row.status} job cannot be assigned.",
+                        status=409,
+                        details={"state": job_row.status},
+                    )
+                if row.assigned_job_id != job_row.id:
+                    row.assigned_job_id = job_row.id
+                    changed = True
+                nudge = job_row.status in ("queued", "running")
+        if changed:
+            trail.record(
+                session,
+                who.org_id,
+                "device_updated",
+                actor_type="user",
+                actor_id=who.user.id,
+                object_type="device",
+                object_id=row.id,
+            )
+        view = (await _device_views(request, session, who.org_id, [row]))[0]
+    if changed:
+        state.hub.publish(who.org_id, "device", device_id)
+    if nudge:
+        await job_available(state, who.org_id)
+    return view
+
+
+@router.post("/pilot-key/rotate")
+async def rotate_pilot_key(body: RotatePilotKeyInput, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.write() as session:
+        try:
+            new_fp, cmd_rows = await signing.apply_key_rotation(
+                session,
+                who.org_id,
+                body.new_public_key,
+                body.signature,
+                body.issued_at,
+                user_id=who.user.id,
+            )
+        except signing.SigningError as problem:
+            raise ApiError("invalid_signature", str(problem), status=400) from None
+    commands.push(state.hub, cmd_rows)
+    state.hub.publish(who.org_id, "pilot_key", None)
+    return {"fingerprint": new_fp, "commands_queued": len(cmd_rows)}
 
 
 @router.get("/devices/{device_id}/heartbeats")
@@ -854,6 +952,7 @@ async def create_job(body: NewJob, request: Request, who: Admin = Who):
             start=body.start,
             parent_job_id=body.parent_job_id,
             start_mode=body.start_mode,
+            parameters=body.parameters,
         )
         trail.record(
             session,
@@ -918,7 +1017,12 @@ async def patch_job(job_id: UUID, body: JobChange, request: Request, who: Admin 
         row = await get_owned(session, Job, who.org_id, job_id)
         was_prepared = row.status == "prepared"
         await jobs.configure(
-            session, row, who.user.id, start_mode=body.start_mode, approve=body.approve
+            session,
+            row,
+            who.user.id,
+            start_mode=body.start_mode,
+            approve=body.approve,
+            parameters=body.parameters,
         )
         view = await _job_view(session, who.org_id, row)
         nudged = was_prepared and row.status in ("queued", "running")

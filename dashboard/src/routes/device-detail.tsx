@@ -1,15 +1,26 @@
+import { useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router";
-import { ArrowLeft } from "lucide-react";
-import { Ago } from "@/components/app/helpers";
+import { ArrowLeft, Pencil } from "lucide-react";
+import { Ago, Fingerprint, WriteButton, useAction } from "@/components/app/helpers";
 import { DeviceMenu } from "@/components/app/pairing";
 import { ErrorState, KeyValues, LoadingRows, PageHeader, Section } from "@/components/app/page";
-import { Fingerprint } from "@/components/app/helpers";
 import { DeviceStatus, SandboxBadge, StatusBadge } from "@/components/app/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, ApiError, type Device, type DeviceHeartbeat } from "@/lib/api";
+import { api, ApiError, errorText, type Device, type DeviceHeartbeat } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
-import { useSession } from "@/lib/session";
+import { useReadOnly, useSession } from "@/lib/session";
+import { toast } from "@/lib/toast";
 import { absolute, bytes, shortHash, words } from "@/lib/utils";
 
 const PURGE: Record<string, string> = {
@@ -21,6 +32,9 @@ const PURGE: Record<string, string> = {
 export function DeviceDetail() {
   const { id = "" } = useParams();
   const { me } = useSession();
+  const readOnly = useReadOnly();
+  const [renaming, setRenaming] = useState(false);
+  const { busy, run } = useAction();
   const { data: device, error, loading, reload } = useQuery(
     `device:${id}`,
     () => api<Device>("GET", `/devices/${id}`),
@@ -75,7 +89,16 @@ export function DeviceDetail() {
           </span>
         }
         description={[device.platform, device.vahan_version && `Vahan ${device.vahan_version}`].filter(Boolean).join(", ")}
-        actions={<DeviceMenu device={device} onDone={reload} />}
+        actions={
+          <div className="flex items-center gap-2">
+            {!readOnly && (
+              <Button variant="outline" size="sm" onClick={() => setRenaming(true)}>
+                <Pencil /> Rename
+              </Button>
+            )}
+            <DeviceMenu device={device} onDone={reload} />
+          </div>
+        }
       />
 
       <div className="mb-6 flex flex-col gap-3">
@@ -123,7 +146,34 @@ export function DeviceDetail() {
             {device.paused ? "Paused. It takes no new pages until you resume it." : "Idle. It asks for a page whenever there is work."}
           </p>
         )}
+        {device.assigned_job_id && (
+          <p className="mt-3 flex flex-wrap items-center gap-3 text-sm text-muted-foreground">
+            <span>
+              Pinned to job{" "}
+              <Link to={`/jobs/${device.assigned_job_id}`} className="mono underline underline-offset-4 text-foreground">
+                {shortHash(device.assigned_job_id)}
+              </Link>
+            </span>
+            {!readOnly && (
+              <WriteButton
+                variant="outline"
+                size="xs"
+                disabled={busy}
+                onClick={async () => {
+                  await run(
+                    () => api("PATCH", `/devices/${device.id}`, { assigned_job_id: null }),
+                    "Cleared pinned job.",
+                  );
+                  reload();
+                }}
+              >
+                Clear pin
+              </WriteButton>
+            )}
+          </p>
+        )}
       </Section>
+      <RenameDeviceDialog device={device} open={renaming} onOpenChange={setRenaming} onSaved={reload} />
 
       <Section title="Connection">
         <KeyValues
@@ -247,4 +297,66 @@ function CapabilityRows({ capabilities }: { capabilities: Record<string, unknown
     ]);
   }
   return <KeyValues items={items} />;
+}
+
+function RenameDeviceDialog({
+  device,
+  open,
+  onOpenChange,
+  onSaved,
+}: {
+  device: Device;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSaved: () => void;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const name = String(new FormData(event.currentTarget).get("name")).trim();
+    if (!name || name === device.name) {
+      onOpenChange(false);
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await api("PATCH", `/devices/${device.id}`, { name });
+      toast.done("Device renamed.");
+      onSaved();
+      onOpenChange(false);
+    } catch (problem) {
+      setError(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <form onSubmit={submit} className="grid gap-4">
+          <DialogHeader>
+            <DialogTitle>Rename device</DialogTitle>
+          </DialogHeader>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="rename-device">Name</Label>
+            <Input id="rename-device" name="name" defaultValue={device.name} maxLength={100} required autoFocus />
+          </div>
+          {error && (
+            <p role="alert" className="text-sm text-bad">
+              {error}
+            </p>
+          )}
+          <DialogFooter>
+            <Button type="submit" disabled={busy}>
+              Save name
+            </Button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
 }
