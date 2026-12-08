@@ -8,9 +8,9 @@ from typing import Literal
 from urllib.parse import unquote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
 from vahak.api import deps, views
@@ -24,6 +24,7 @@ from vahak.models import (
     Device,
     Event,
     Export,
+    Heartbeat,
     Job,
     JobTarget,
     Page,
@@ -319,6 +320,28 @@ async def get_device(device_id: UUID, request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         row = await get_owned(session, Device, who.org_id, device_id)
         return (await _device_views(request, session, who.org_id, [row]))[0]
+
+
+@router.get("/devices/{device_id}/heartbeats")
+async def device_heartbeats(
+    device_id: UUID,
+    request: Request,
+    limit: int = Query(default=100, ge=1, le=500),
+    since_hours: int = Query(default=48, ge=1, le=168),
+    who: Admin = Who,
+):
+    cutoff = utcnow() - timedelta(hours=since_hours)
+    async with app_state(request).db.read() as session:
+        await get_owned(session, Device, who.org_id, device_id)
+        rows = list(
+            await session.scalars(
+                owned(Heartbeat, who.org_id)
+                .where(Heartbeat.device_id == device_id, Heartbeat.at >= cutoff)
+                .order_by(Heartbeat.at.desc(), Heartbeat.id.desc())
+                .limit(limit)
+            )
+        )
+        return {"heartbeats": [views.heartbeat(r) for r in rows]}
 
 
 @router.post("/devices/{device_id}/revoke", status_code=204)
@@ -783,14 +806,32 @@ async def _job_view(session, org_id: UUID, row: Job) -> dict:
 
 
 @router.get("/jobs")
-async def list_jobs(request: Request, who: Admin = Who):
+async def list_jobs(
+    request: Request,
+    status: str | None = None,
+    source_id: UUID | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    who: Admin = Who,
+):
     async with app_state(request).db.read() as session:
+        base = owned(Job, who.org_id)
+        if status is not None:
+            base = base.where(Job.status == status)
+        if source_id is not None:
+            base = base.where(Job.source_id == source_id)
+        total = await session.scalar(select(func.count()).select_from(base.subquery())) or 0
         rows = list(
             await session.scalars(
-                owned(Job, who.org_id).order_by(Job.created_at.desc(), Job.id.desc()).limit(200)
+                base.order_by(Job.created_at.desc(), Job.id.desc()).offset(offset).limit(limit)
             )
         )
-        return {"jobs": [await _job_view(session, who.org_id, r) for r in rows]}
+        return {
+            "jobs": [await _job_view(session, who.org_id, r) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
 
 async def _announce(request: Request, org_id: UUID, job_id: UUID, *, nudge: bool = False):
@@ -829,15 +870,28 @@ async def create_job(body: NewJob, request: Request, who: Admin = Who):
 
 
 @router.get("/jobs/{job_id}")
-async def get_job(job_id: UUID, request: Request, who: Admin = Who):
+async def get_job(
+    job_id: UUID,
+    request: Request,
+    target_status: str | None = None,
+    targets_limit: int = Query(default=500, ge=1, le=2000),
+    targets_offset: int = Query(default=0, ge=0),
+    attempts_limit: int = Query(default=500, ge=1, le=2000),
+    attempts_offset: int = Query(default=0, ge=0),
+    who: Admin = Who,
+):
     async with app_state(request).db.read() as session:
         row = await get_owned(session, Job, who.org_id, job_id)
-        targets = await session.scalars(
-            owned(JobTarget, who.org_id)
-            .where(JobTarget.job_id == job_id)
-            .order_by(JobTarget.created_at, JobTarget.id)
+        t_q = owned(JobTarget, who.org_id).where(JobTarget.job_id == job_id)
+        if target_status is not None:
+            t_q = t_q.where(JobTarget.status == target_status)
+        targets = list(
+            await session.scalars(
+                t_q.order_by(JobTarget.created_at, JobTarget.id)
+                .offset(targets_offset)
+                .limit(targets_limit)
+            )
         )
-        targets = list(targets)
         attempts = await session.execute(
             select(Attempt, JobTarget.url, Device.name)
             .join(
@@ -847,7 +901,8 @@ async def get_job(job_id: UUID, request: Request, who: Admin = Who):
             .join(Device, (Device.org_id == Attempt.org_id) & (Device.id == Attempt.device_id))
             .where(Attempt.org_id == who.org_id, Attempt.job_id == job_id)
             .order_by(Attempt.started_at.desc(), Attempt.id.desc())
-            .limit(500)
+            .offset(attempts_offset)
+            .limit(attempts_limit)
         )
         return {
             **await _job_view(session, who.org_id, row),
@@ -1196,15 +1251,31 @@ def _detect_media_type(page_id: UUID, raw_bytes: bytes) -> tuple[str, str]:
 
 
 @router.get("/pages")
-async def list_pages(job_id: UUID, request: Request, who: Admin = Who):
+async def list_pages(
+    request: Request,
+    job_id: UUID | None = None,
+    source_id: UUID | None = None,
+    http_status: int | None = None,
+    limit: int = Query(default=500, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    who: Admin = Who,
+):
     async with app_state(request).db.read() as session:
-        await get_owned(session, Job, who.org_id, job_id)
+        q = owned(Page, who.org_id)
+        if job_id is not None:
+            await get_owned(session, Job, who.org_id, job_id)
+            q = q.where(Page.job_id == job_id)
+        if source_id is not None:
+            await get_owned(session, Source, who.org_id, source_id)
+            q = q.join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)).where(
+                Job.source_id == source_id
+            )
+        if http_status is not None:
+            q = q.where(Page.http_status == http_status)
+        total = await session.scalar(select(func.count()).select_from(q.subquery())) or 0
         rows = list(
             await session.scalars(
-                owned(Page, who.org_id)
-                .where(Page.job_id == job_id)
-                .order_by(Page.fetched_at.desc(), Page.id.desc())
-                .limit(500)
+                q.order_by(Page.fetched_at.desc(), Page.id.desc()).offset(offset).limit(limit)
             )
         )
         copies_by_page: dict[UUID, list[PageCopy]] = defaultdict(list)
@@ -1216,7 +1287,12 @@ async def list_pages(job_id: UUID, request: Request, who: Admin = Who):
             )
             for c in copy_rows:
                 copies_by_page[c.page_id].append(c)
-        return {"pages": [views.page(r, copies_by_page.get(r.id, [])) for r in rows]}
+        return {
+            "pages": [views.page(r, copies_by_page.get(r.id, [])) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
 
 @router.get("/pages/{page_id}/content")
@@ -1311,12 +1387,35 @@ async def get_page_content(
 
 
 @router.get("/trail")
-async def activity_trail(request: Request, who: Admin = Who):
+async def activity_trail(
+    request: Request,
+    action: str | None = None,
+    object_type: str | None = None,
+    object_id: UUID | None = None,
+    limit: int = Query(default=200, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
+    who: Admin = Who,
+):
     async with app_state(request).db.read() as session:
-        rows = await session.scalars(
-            owned(Event, who.org_id).order_by(Event.at.desc(), Event.id.desc()).limit(200)
+        q = owned(Event, who.org_id)
+        if action is not None:
+            q = q.where(Event.action == action)
+        if object_type is not None:
+            q = q.where(Event.object_type == object_type)
+        if object_id is not None:
+            q = q.where(Event.object_id == object_id)
+        total = await session.scalar(select(func.count()).select_from(q.subquery())) or 0
+        rows = list(
+            await session.scalars(
+                q.order_by(Event.at.desc(), Event.id.desc()).offset(offset).limit(limit)
+            )
         )
-        return {"events": [views.event(r) for r in rows]}
+        return {
+            "events": [views.event(r) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
 
 
 @router.get("/events")

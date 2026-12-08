@@ -8,6 +8,7 @@ from vahak.models import (
     Device,
     Event,
     Export,
+    Heartbeat,
     Job,
     JobTarget,
     Page,
@@ -187,12 +188,15 @@ def attempt(row: Attempt, url: str, device_name: str) -> dict:
             "http_status",
             "egress_ip",
             "started_at",
+            "scheduled_start_at",
             "finished_at",
             "error",
             "kind",
             "bytes_in",
             "bytes_out",
             "navigations_seen",
+            "sandbox_exit_code",
+            "sandbox_killed_by_limit",
         ),
         "url": url,
         "device_name": device_name,
@@ -299,3 +303,7 @@ def event(row: Event) -> dict:
     return pick(
         row, "id", "at", "actor_type", "actor_id", "action", "object_type", "object_id", "detail"
     )
+
+
+def heartbeat(row: Heartbeat) -> dict:
+    return pick(row, "id", "at", "cpu_percent", "ram_percent", "active_job_id")

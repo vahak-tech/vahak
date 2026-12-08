@@ -202,14 +202,18 @@ class Attempt(Base):
     http_status: Mapped[int | None]
     # The rate-limit key: an IP or an IPv6 /64.
     egress_ip: Mapped[str]
-    # When the request may start. The slot is released 60 seconds after this.
+    # When the grant slot was issued (slot released SLOT_LIFE after this).
     started_at: Mapped[datetime]
+    # Earliest time the Vahan may send the request (started_at + wait_ms).
+    scheduled_start_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
     error: Mapped[str | None]
     kind: Mapped[str | None]
     bytes_in: Mapped[int | None]
     bytes_out: Mapped[int | None]
     navigations_seen: Mapped[int | None]
+    sandbox_exit_code: Mapped[int | None]
+    sandbox_killed_by_limit: Mapped[str | None] = mapped_column(String(32))
 
 
 class RateLimitState(Base):

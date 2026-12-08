@@ -6,7 +6,8 @@ import { ErrorState, KeyValues, LoadingRows, PageHeader, Section } from "@/compo
 import { Fingerprint } from "@/components/app/helpers";
 import { DeviceStatus, SandboxBadge, StatusBadge } from "@/components/app/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
-import { api, ApiError, type Device } from "@/lib/api";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { api, ApiError, type Device, type DeviceHeartbeat } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
 import { useSession } from "@/lib/session";
 import { absolute, bytes, shortHash, words } from "@/lib/utils";
@@ -24,6 +25,11 @@ export function DeviceDetail() {
     `device:${id}`,
     () => api<Device>("GET", `/devices/${id}`),
     { on: (c) => (c.type === "device" && c.id === id) || c.type === "attempt", every: 15_000 },
+  );
+  const { data: hbData } = useQuery(
+    `device-heartbeats:${id}`,
+    () => api<{ heartbeats: DeviceHeartbeat[] }>("GET", `/devices/${id}/heartbeats?limit=15`),
+    { on: (c) => c.type === "device" && c.id === id, every: 30_000 },
   );
 
   const back = (
@@ -164,6 +170,41 @@ export function DeviceDetail() {
       {Object.keys(device.capabilities).length > 0 && (
         <Section title="Reported capabilities">
           <CapabilityRows capabilities={device.capabilities} />
+        </Section>
+      )}
+
+      {hbData && hbData.heartbeats.length > 0 && (
+        <Section title="Recent heartbeats" description="CPU and memory usage reported over the last 48 hours.">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Time</TableHead>
+                <TableHead className="text-right">CPU</TableHead>
+                <TableHead className="text-right">RAM</TableHead>
+                <TableHead>Active job</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {hbData.heartbeats.map((h) => (
+                <TableRow key={h.id}>
+                  <TableCell title={absolute(h.at)}>
+                    <Ago value={h.at} />
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{h.cpu_percent.toFixed(1)}%</TableCell>
+                  <TableCell className="text-right tabular-nums">{h.ram_percent.toFixed(1)}%</TableCell>
+                  <TableCell>
+                    {h.active_job_id ? (
+                      <Link to={`/jobs/${h.active_job_id}`} className="mono text-xs underline underline-offset-4">
+                        {shortHash(h.active_job_id)}
+                      </Link>
+                    ) : (
+                      "—"
+                    )}
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
         </Section>
       )}
     </>

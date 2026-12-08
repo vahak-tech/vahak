@@ -95,12 +95,23 @@ export type Attempt = {
   http_status: number | null;
   egress_ip: string | null;
   started_at: string;
+  scheduled_start_at?: string | null;
   finished_at: string | null;
   error: string | null;
   kind: string;
   bytes_in: number | null;
   bytes_out: number | null;
   navigations_seen: number | null;
+  sandbox_exit_code?: number | null;
+  sandbox_killed_by_limit?: string | null;
+};
+
+export type DeviceHeartbeat = {
+  id: string;
+  at: string;
+  cpu_percent: number;
+  ram_percent: number;
+  active_job_id: string | null;
 };
 
 export type JobDetail = Job & { targets: Target[]; attempts: Attempt[] };

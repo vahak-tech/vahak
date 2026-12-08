@@ -115,10 +115,7 @@ async def test_one_ip_is_spaced_by_the_rule(state, make_vahan, make_job):
     await a.result(first["attempt"]["id"], http_status=200)
     second = (await b.next()).json()
     assert 4000 < second["wait_ms"] <= 5000
-    assert (
-        second["valid_for_ms"] == second["wait_ms"] + 60_000
-        or abs(second["valid_for_ms"] - second["wait_ms"] - 60_000) <= 1
-    )
+    assert 59_000 <= second["valid_for_ms"] <= 60_010
 
 
 async def test_the_default_rule_is_two_seconds_and_one_at_a_time(make_vahan, make_job):
@@ -589,9 +586,19 @@ async def test_future_wait_is_bounded_and_in_flight_drops_on_completion(
     assert g1["wait_ms"] <= 100
     g2 = (await b.next()).json()
     assert 19_000 <= g2["wait_ms"] <= 20_000
+    assert g2["valid_for_ms"] <= 60_010
     # Third queued worker would exceed MAX_WAIT_MS (30s), so it gets 204 instead.
     g3 = await c.next()
     assert g3.status_code == 204 and int(g3.headers[RETRY]) <= 30_000
+
+    # Verify started_at marks issue time while scheduled_start_at holds future wait target.
+    from uuid import UUID
+
+    async with state.db.read() as session:
+        att_b = await session.get(Attempt, UUID(g2["attempt"]["id"]))
+        assert att_b.scheduled_start_at is not None
+        assert att_b.scheduled_start_at > att_b.started_at
+        assert (att_b.scheduled_start_at - att_b.started_at) >= timedelta(seconds=19)
 
     # When `a` finishes, in_flight reflects only `b` (1) immediately without waiting for reaper.
     await a.result(g1["attempt"]["id"], http_status=200)
@@ -599,7 +606,10 @@ async def test_future_wait_is_bounded_and_in_flight_drops_on_completion(
         row = await session.scalar(select(RateLimitState).where(RateLimitState.scope == "host"))
     assert row.in_flight == 1
 
-    # Silent device `b` with future started_at (+20s) is reaped at 5m5s after last_seen_at.
+    # Without last_seen_at, silent `b` is reaped after lost_after from started_at (no +wait_ms).
+    async with state.db.write() as session:
+        dev_b = await session.get(Device, UUID(b.device_id))
+        dev_b.last_seen_at = None
     lost = await reaper.run_once(state, utcnow() + timedelta(minutes=5, seconds=5))
     assert [str(x.id) for x in lost] == [g2["attempt"]["id"]]
     async with state.db.read() as session:

@@ -532,6 +532,13 @@ function Attempts({ attempts }: { attempts: Attempt[] }) {
                     {meaningOf(a.error) ?? words(a.error)}
                   </span>
                 )}
+                {(a.sandbox_killed_by_limit || (a.sandbox_exit_code != null && a.sandbox_exit_code !== 0)) && (
+                  <span className="mt-0.5 block text-xs text-warn">
+                    {a.sandbox_killed_by_limit ? `limit: ${a.sandbox_killed_by_limit}` : null}
+                    {a.sandbox_killed_by_limit && a.sandbox_exit_code != null && a.sandbox_exit_code !== 0 ? " · " : null}
+                    {a.sandbox_exit_code != null && a.sandbox_exit_code !== 0 ? `exit ${a.sandbox_exit_code}` : null}
+                  </span>
+                )}
               </TableCell>
               <TableCell className="text-right tabular-nums">{duration(attemptMs(a))}</TableCell>
               <TableCell className="text-right tabular-nums">{bytes(a.bytes_in)}</TableCell>

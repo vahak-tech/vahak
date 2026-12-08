@@ -18,6 +18,7 @@ export const meaningOf = (code: string | null | undefined) => (code ? ERROR_MEAN
 export const WORTH_A_LOOK = new Set([
   "ungranted_request",
   "sandbox_unsafe",
+  "sandbox_limit_exceeded",
   "bundle_rejected",
   "execution_disabled_by_owner",
   "host_blocked",
@@ -29,6 +30,7 @@ export const WORTH_A_LOOK = new Set([
 export const EVENT_MEANING: Record<string, string> = {
   ungranted_request: "A script made a request outside its one granted navigation.",
   sandbox_unsafe: "A device's box failed its own test, so it ran nothing.",
+  sandbox_limit_exceeded: "A script exceeded its container resource limit (CPU, memory, or timeout).",
   bundle_rejected: "A device refused a script: the signature or archive did not check out.",
   host_blocked: "A site refused a device repeatedly, so the host is paused for that address.",
   host_unblocked: "A pilot lifted the pause on a host.",

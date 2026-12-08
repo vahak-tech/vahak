@@ -56,6 +56,7 @@ async def _build(
     resumed: bool,
 ) -> Grant:
     source = await get_owned(session, Source, job.org_id, job.source_id)
+    scheduled = attempt.scheduled_start_at or attempt.started_at
     return Grant(
         attempt=GrantAttempt(id=attempt.id, number=attempt.number, retry_of=attempt.retry_of),
         job=GrantJob(id=job.id, instruction_version=job.instruction_version),
@@ -64,7 +65,7 @@ async def _build(
         # A reference is small, so every grant carries it and a restarted Vahan needs no memory.
         instruction=BundleRef.model_validate(job.instruction) if job.instruction else None,
         rate_rules=wire_rules(await source_rules(session, job.org_id, source.id)),
-        wait_ms=_ms(attempt.started_at - now),
+        wait_ms=_ms(scheduled - now),
         valid_for_ms=_ms(attempt.started_at + SLOT_LIFE - now),
         resumed=resumed,
     )
@@ -97,7 +98,9 @@ async def _resume(
         if decision.start_at is None:
             return NoGrant(decision.retry_after_ms)
         previous = attempt.egress_ip
-        attempt.egress_ip, attempt.started_at = egress, decision.start_at
+        attempt.egress_ip = egress
+        attempt.started_at = now
+        attempt.scheduled_start_at = decision.start_at
         await session.flush()
         await rate_limits.reserve(session, host, egress, decision.start_at, now)
         if previous != egress:
@@ -279,7 +282,8 @@ async def _create(
         number=(previous.number if previous else 0) + 1,
         retry_of=previous.id if previous and previous.status == "lost" else None,
         egress_ip=egress,
-        started_at=start_at,
+        started_at=now,
+        scheduled_start_at=start_at,
     )
     session.add(attempt)
     await session.flush()

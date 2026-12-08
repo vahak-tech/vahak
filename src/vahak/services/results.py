@@ -119,29 +119,43 @@ def _record_script_events(session, device, job, target, body) -> None:
     """What a script did that the pilot should be able to see afterwards."""
     refused = body.sandbox.refused_connections if body.sandbox else 0
     if body.error == ERROR_EXTRA_NAVIGATION or refused:
-        action, detail = (
+        trail.record(
+            session,
+            device.org_id,
             "ungranted_request",
-            {
-                "extra_navigation": body.error == ERROR_EXTRA_NAVIGATION,
-                "refused_connections": refused,
-                "refused_hosts": body.sandbox.refused_hosts if body.sandbox else [],
-            },
+            actor_type="device",
+            actor_id=device.id,
+            object_type="job",
+            object_id=job.id,
+            url=target.url,
+            extra_navigation=body.error == ERROR_EXTRA_NAVIGATION,
+            refused_connections=refused,
+            refused_hosts=body.sandbox.refused_hosts if body.sandbox else [],
         )
     elif body.error in (ERROR_BUNDLE_REJECTED, ERROR_SANDBOX_UNSAFE):
-        action, detail = body.error, {}
-    else:
-        return
-    trail.record(
-        session,
-        device.org_id,
-        action,
-        actor_type="device",
-        actor_id=device.id,
-        object_type="job",
-        object_id=job.id,
-        url=target.url,
-        **detail,
-    )
+        trail.record(
+            session,
+            device.org_id,
+            body.error,
+            actor_type="device",
+            actor_id=device.id,
+            object_type="job",
+            object_id=job.id,
+            url=target.url,
+        )
+    if body.sandbox and body.sandbox.killed_by_limit:
+        trail.record(
+            session,
+            device.org_id,
+            "sandbox_limit_exceeded",
+            actor_type="device",
+            actor_id=device.id,
+            object_type="job",
+            object_id=job.id,
+            url=target.url,
+            limit=body.sandbox.killed_by_limit,
+            exit_code=body.sandbox.exit_code,
+        )
 
 
 async def apply(
@@ -209,6 +223,9 @@ async def apply(
     attempt.kind = body.kind.value if body.kind else None
     attempt.bytes_in, attempt.bytes_out = body.bytes_in, body.bytes_out
     attempt.navigations_seen = body.navigations_seen
+    if body.sandbox is not None:
+        attempt.sandbox_exit_code = body.sandbox.exit_code
+        attempt.sandbox_killed_by_limit = body.sandbox.killed_by_limit
 
     changed = False
     if voided:

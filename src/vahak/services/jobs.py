@@ -14,7 +14,11 @@ from vahak.services.urls import check_url
 from vahak_protocol.common import JobStatus, StartMode
 from vahak_protocol.errors import ErrorCode
 
-TERMINAL = (JobStatus.completed.value, JobStatus.partially_completed.value, JobStatus.aborted.value)
+TERMINAL = (
+    JobStatus.completed.value,
+    JobStatus.partially_completed.value,
+    JobStatus.aborted.value,
+)
 
 
 def _conflict(message: str, job: Job) -> ApiError:
@@ -30,7 +34,9 @@ def clean_urls(urls: list[str]) -> list[str]:
             bad.append({"field": f"urls.{index}", "problem": str(problem)})
     if bad:
         raise ApiError(
-            ErrorCode.invalid_request, "Some endpoints are not valid.", details={"fields": bad[:50]}
+            ErrorCode.invalid_request,
+            "Some endpoints are not valid.",
+            details={"fields": bad[:50]},
         )
     return list(dict.fromkeys(cleaned))
 
@@ -54,7 +60,9 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         return
     if tally.get("pending", 0) or tally.get("running", 0):
         if job.status != JobStatus.paused.value:
-            job.status = (JobStatus.running if job.started_at else JobStatus.queued).value
+            job.status = (
+                JobStatus.running if job.started_at else JobStatus.queued
+            ).value
         return
     done = (
         JobStatus.partially_completed
@@ -65,7 +73,9 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         await _finish(session, job, done)
 
 
-async def _maybe_start_follow_up(session: AsyncSession, parent: Job, follow_up: Job) -> bool:
+async def _maybe_start_follow_up(
+    session: AsyncSession, parent: Job, follow_up: Job
+) -> bool:
     if (
         follow_up.requested_by_user_id is None
         or follow_up.status != JobStatus.prepared.value
@@ -78,7 +88,8 @@ async def _maybe_start_follow_up(session: AsyncSession, parent: Job, follow_up: 
         return True
     if (
         follow_up.start_mode == StartMode.after_endpoints.value
-        and parent.status in (JobStatus.completed.value, JobStatus.partially_completed.value)
+        and parent.status
+        in (JobStatus.completed.value, JobStatus.partially_completed.value)
         and parent.total_pages > 0
     ):
         await start_job(session, follow_up)
@@ -97,7 +108,9 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
         source.total_runs += 1
     source.last_run_at, source.last_run_status = utcnow(), status
     if status != JobStatus.aborted.value and job.total_pages > 0:
-        follow_up = await session.scalar(owned(Job, job.org_id).where(Job.parent_job_id == job.id))
+        follow_up = await session.scalar(
+            owned(Job, job.org_id).where(Job.parent_job_id == job.id)
+        )
         if follow_up is not None:
             await _maybe_start_follow_up(session, job, follow_up)
 
@@ -120,9 +133,12 @@ async def create(
         parent = await get_owned(session, Job, org_id, parent_job_id)
         if parent.source_id != source_id:
             raise ApiError(
-                ErrorCode.conflict, "A follow-up job must belong to the same source as its parent."
+                ErrorCode.conflict,
+                "A follow-up job must belong to the same source as its parent.",
             )
-        existing = await session.scalar(owned(Job, org_id).where(Job.parent_job_id == parent.id))
+        existing = await session.scalar(
+            owned(Job, org_id).where(Job.parent_job_id == parent.id)
+        )
         if existing is not None:
             if (
                 existing.requested_by_user_id is not None
@@ -260,7 +276,9 @@ async def add_targets(session: AsyncSession, job: Job, urls: list[str]) -> int:
         raise _conflict("An aborted job takes no new endpoints.", job)
     existing = set(
         await session.scalars(
-            select(JobTarget.url).where(JobTarget.org_id == job.org_id, JobTarget.job_id == job.id)
+            select(JobTarget.url).where(
+                JobTarget.org_id == job.org_id, JobTarget.job_id == job.id
+            )
         )
     )
     fresh = [u for u in clean_urls(urls) if u not in existing]
@@ -323,7 +341,9 @@ async def abort(session: AsyncSession, job: Job, user_id: UUID) -> list:
         target.status = "ignored"
     await _finish(session, job, JobStatus.aborted.value)
     running = await session.scalars(
-        owned(Attempt, job.org_id).where(Attempt.job_id == job.id, Attempt.status == "running")
+        owned(Attempt, job.org_id).where(
+            Attempt.job_id == job.id, Attempt.status == "running"
+        )
     )
     sent = [
         commands.create(
@@ -350,18 +370,23 @@ async def abort(session: AsyncSession, job: Job, user_id: UUID) -> list:
 
 
 async def _chosen(
-    session: AsyncSession, job: Job, statuses: tuple[str, ...], target_ids: list[UUID] | None
+    session: AsyncSession,
+    job: Job,
+    statuses: tuple[str, ...],
+    target_ids: list[UUID] | None,
 ) -> list[JobTarget]:
     query = owned(JobTarget, job.org_id).where(
         JobTarget.job_id == job.id, JobTarget.status.in_(statuses)
     )
     if target_ids is not None:
         query = query.where(JobTarget.id.in_(target_ids))
-    return list(await session.scalars(query.order_by(JobTarget.created_at, JobTarget.id)))
+    return list(
+        await session.scalars(query.order_by(JobTarget.created_at, JobTarget.id))
+    )
 
 
 async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
-    """The pilot's choice: each retry becomes a new, billed attempt.
+    """The pilot's choice: each retry becomes a new, attempt.
 
     With no ids, every failed endpoint. A blocked one is retried only by id.
     """
@@ -375,7 +400,9 @@ async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) 
     return len(targets)
 
 
-async def ignore_failed(session: AsyncSession, job: Job, target_ids: list[UUID] | None) -> int:
+async def ignore_failed(
+    session: AsyncSession, job: Job, target_ids: list[UUID] | None
+) -> int:
     statuses = ("failed",) if target_ids is None else ("failed", "blocked")
     targets = await _chosen(session, job, statuses, target_ids)
     for target in targets:
