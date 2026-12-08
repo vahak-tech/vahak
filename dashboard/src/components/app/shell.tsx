@@ -77,6 +77,7 @@ const NAV: NavItem[] = [
   { to: "/storage", label: "Storage", icon: HardDrive, key: "t" },
   { to: "/alerts", label: "Alerts", icon: Bell, key: "a" },
   { to: "/events", label: "Events", icon: ScrollText, key: "e" },
+  { to: "/license", label: "License", icon: KeyRound, key: "l" },
 ];
 
 function useNavCounts() {

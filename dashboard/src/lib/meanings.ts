@@ -63,6 +63,8 @@ export const EVENT_MEANING: Record<string, string> = {
   schedule_skipped: "A scheduled run was skipped because its source was archived or missing a script.",
   alert_channel_created: "An outbound alert or webhook channel was added.",
   completion_sink_failed: "A job completion export or webhook sink failed.",
+  license_installed: "A commercial license key was installed.",
+  license_removed: "A commercial license key was removed; reverted to Community.",
   login: "A pilot signed in.",
 };
 
@@ -73,6 +75,6 @@ export function eventGroup(action: string): EventGroup {
   if (action === "login_failed") return "access";
   if (/^(device_|pairing_|token_)/.test(action)) return "devices";
   if (/^(job_|bundle_|host_|attempt_|export_|purge_|storage_|schedule_|completion_)/.test(action)) return "jobs";
-  if (/^(alert_)/.test(action)) return "access";
+  if (/^(alert_|license_)/.test(action)) return "access";
   return "access";
 }

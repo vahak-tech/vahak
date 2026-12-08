@@ -18,6 +18,8 @@ class Config:
     offline_after_s: int = 45
     lost_after_s: int = 300
     allow_insecure_cookies: bool = False
+    # Overridable only in Python (tests), never via environment variables.
+    license_public_key: str | None = None
 
     @property
     def database_path(self) -> Path:

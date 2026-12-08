@@ -6,8 +6,9 @@ from pathlib import Path
 
 import typer
 
-from vahak import setup, signing
+from vahak import commercial, setup, signing
 from vahak.auth.passwords import RULE
+from vahak.commercial.keys import LicenseError
 from vahak.config import Config
 from vahak.db import Database
 from vahak.services import mcp, settings
@@ -23,6 +24,8 @@ keys_app = typer.Typer(no_args_is_help=True, help="The pilot's signing key.")
 app.add_typer(keys_app, name="keys")
 bundle_app = typer.Typer(no_args_is_help=True, help="Sign and add script bundles.")
 app.add_typer(bundle_app, name="bundle")
+license_app = typer.Typer(no_args_is_help=True, help="Manage commercial license keys.")
+app.add_typer(license_app, name="license")
 
 
 def _password(env: str, prompt: str) -> str:
@@ -277,6 +280,86 @@ def run_mcp(
         _fail(problem)
         return
     mcp.serve_stdio(Config.from_env(), org_id=parsed_org)
+
+
+@license_app.command("install")
+def license_install(
+    key_or_path: str = typer.Argument(..., help="Signed `vhk_lic_...` key or path to a file."),
+) -> None:
+    """Validate and install an offline signed commercial license key."""
+    candidate = Path(key_or_path)
+    try:
+        raw = candidate.read_text(encoding="utf-8") if candidate.is_file() else key_or_path
+    except OSError as problem:
+        _fail(problem)
+        return
+    config = Config.from_env()
+
+    async def _run():
+        db = Database(config.database_url)
+        try:
+            async with db.write() as session:
+                return await commercial.install_license(session, config, raw)
+        finally:
+            await db.dispose()
+
+    try:
+        ent = setup.run(_run())
+    except LicenseError as problem:
+        _fail(problem)
+        return
+    seats_label = "unlimited" if ent.seats is None else str(ent.seats)
+    expiry_label = (
+        "lifetime" if ent.lifetime else (ent.expires_at.isoformat() if ent.expires_at else "none")
+    )
+    typer.echo(
+        f"Installed {ent.edition} license for {ent.holder} "
+        f"(seats: {seats_label}, expires: {expiry_label})."
+    )
+
+
+@license_app.command("status")
+def license_status() -> None:
+    """Show the active license edition, status, seats, and enabled capabilities."""
+    config = Config.from_env()
+
+    async def _run():
+        db = Database(config.database_url)
+        try:
+            async with db.read() as session:
+                return await commercial.current_entitlements(session, config)
+        finally:
+            await db.dispose()
+
+    ent = setup.run(_run())
+    seats_label = "unlimited" if ent.seats is None else str(ent.seats)
+    typer.echo(f"Edition: {ent.edition} ({ent.status})")
+    if ent.holder:
+        typer.echo(f"Holder:  {ent.holder} <{ent.email}>")
+    typer.echo(f"Seats:   {seats_label}")
+    if ent.lifetime:
+        typer.echo("Expires: lifetime")
+    elif ent.expires_at:
+        typer.echo(f"Expires: {ent.expires_at.isoformat()}")
+    enabled = [k for k, v in ent.features.model_dump().items() if v]
+    typer.echo(f"Features: {', '.join(enabled) if enabled else 'community core'}")
+
+
+@license_app.command("remove")
+def license_remove() -> None:
+    """Remove any installed commercial license and revert to Community ($0)."""
+    config = Config.from_env()
+
+    async def _run():
+        db = Database(config.database_url)
+        try:
+            async with db.write() as session:
+                return await commercial.remove_license(session)
+        finally:
+            await db.dispose()
+
+    ent = setup.run(_run())
+    typer.echo(f"Removed. Active edition: {ent.edition} ({ent.status}).")
 
 
 if __name__ == "__main__":

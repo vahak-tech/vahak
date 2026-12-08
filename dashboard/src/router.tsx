@@ -8,6 +8,7 @@ import { Events } from "@/routes/events";
 import { Hosts } from "@/routes/hosts";
 import { JobDetail } from "@/routes/job-detail";
 import { Jobs } from "@/routes/jobs";
+import { License } from "@/routes/license";
 import { Login } from "@/routes/login";
 import { NotFound } from "@/routes/not-found";
 import { Overview } from "@/routes/overview";
@@ -39,6 +40,7 @@ export const router = createBrowserRouter([
           { path: "storage", Component: Storage },
           { path: "alerts", Component: Alerts },
           { path: "events", Component: Events },
+          { path: "license", Component: License },
           { path: "*", Component: NotFound },
         ],
       },

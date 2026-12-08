@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 
 from vahak.auth.keys import ensure_master_key
 from vahak.auth.passwords import hash_password
+from vahak.commercial.guard import SeatLimitError, ensure_seat_available
 from vahak.config import Config
 from vahak.db import Database
 from vahak.ids import utcnow
@@ -68,6 +69,10 @@ async def add_user(config: Config, email: str, password: str, *, read_only: bool
             org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
             if await session.scalar(select(User.id).where(User.email == email.strip().lower())):
                 raise SetupError("That email already has an account.")
+            try:
+                await ensure_seat_available(session, config, org_id, read_only=read_only)
+            except SeatLimitError as exc:
+                raise SetupError(str(exc)) from exc
             session.add(
                 User(
                     org_id=org_id,

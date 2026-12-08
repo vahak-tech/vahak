@@ -13,12 +13,14 @@ MAX_LOSS_RETRIES = "max_loss_retries"  # null means unlimited
 TRUSTED_PROXIES = "trusted_proxies"
 ALLOW_PRIVATE_STORAGE = "allow_private_storage_endpoints"
 PILOT_PUBLIC_KEY = "pilot_public_key"
+COMMERCIAL_LICENSE = "commercial_license"
 
 DEFAULTS: dict[str, Any] = {
     MAX_LOSS_RETRIES: 3,
     TRUSTED_PROXIES: [],
     ALLOW_PRIVATE_STORAGE: False,
     PILOT_PUBLIC_KEY: None,
+    COMMERCIAL_LICENSE: None,
 }
 
 

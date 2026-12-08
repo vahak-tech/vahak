@@ -1,11 +1,40 @@
 // The dashboard calls only /api. The session lives in an HttpOnly cookie, and the
 // CSRF token is kept in memory, never in browser storage.
 
+export type LicenseFeatures = {
+  alerts_webhooks: boolean;
+  mcp_server: boolean;
+  pro_recipes: boolean;
+  rbac_roles: boolean;
+  bundle_approvals: boolean;
+  audit_exports: boolean;
+  org_api_keys: boolean;
+  multi_workspace: boolean;
+  sso_oidc: boolean;
+};
+
+export type Entitlements = {
+  edition: "community" | "pro" | "team" | "enterprise";
+  status: "unlicensed" | "active" | "grace" | "expired";
+  license_id: string | null;
+  holder: string | null;
+  email: string | null;
+  seats: number | null;
+  max_users: number | null;
+  lifetime: boolean;
+  issued_at: string | null;
+  expires_at: string | null;
+  grace_until: string | null;
+  days_remaining: number | null;
+  features: LicenseFeatures;
+};
+
 export type Me = {
   user: { email: string; name: string | null; read_only: boolean };
   org: { id: string; name: string };
   csrf_token: string;
   pilot_key_fingerprint: string | null;
+  entitlements?: Entitlements;
 };
 
 export type Owner = { name: string | null; contact: string | null; note: string | null };

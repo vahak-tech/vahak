@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from vahak import __version__, setup
+from vahak import __version__, commercial, setup
 from vahak.api import admin, auth, device, errors
 from vahak.api.middleware import EdgeMiddleware
 from vahak.config import Config
@@ -69,6 +69,7 @@ def create_app(config: Config) -> FastAPI:
     app.add_middleware(EdgeMiddleware)
     app.include_router(auth.router)
     app.include_router(admin.router)
+    app.include_router(commercial.router)
     app.include_router(device.router)
 
     @app.get("/healthz")

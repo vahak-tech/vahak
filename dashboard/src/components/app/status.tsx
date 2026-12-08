@@ -40,6 +40,8 @@ const TONES: Record<string, Tone> = {
   changed: "warn",
   unchanged: "idle",
   sent: "good",
+  grace: "warn",
+  unlicensed: "idle",
 };
 
 const STYLES: Record<Tone, string> = {

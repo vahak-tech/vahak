@@ -12,6 +12,7 @@ from vahak.api.errors import ApiError, too_many
 from vahak.api.netutil import egress_key
 from vahak.auth import sessions
 from vahak.auth.passwords import verify_password
+from vahak.commercial import current_entitlements
 from vahak.ids import utcnow
 from vahak.models import AdminSession, Org, User
 from vahak.services import settings, trail
@@ -30,11 +31,13 @@ async def _me(request: Request, user: User, token: str) -> dict:
     async with state.db.read() as session:
         org = await session.get(Org, user.org_id)
         public_key = await settings.get(session, settings.PILOT_PUBLIC_KEY)
+        entitlements = await current_entitlements(session, state.config)
     return {
         "user": {"email": user.email, "name": user.name, "read_only": user.read_only},
         "org": {"id": org.id, "name": org.name},
         "csrf_token": state.keys.csrf_token(token),
         "pilot_key_fingerprint": key_fingerprint(public_key) if public_key else None,
+        "entitlements": entitlements.model_dump(mode="json"),
     }
 
 
