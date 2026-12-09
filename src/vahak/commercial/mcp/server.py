@@ -15,6 +15,7 @@ from uuid import UUID
 from vahak import __version__
 from vahak.api import views
 from vahak.api.errors import ApiError
+from vahak.commercial import schedules
 from vahak.commercial.keys import LicenseError
 from vahak.commercial.store import current_entitlements
 from vahak.config import Config
@@ -27,10 +28,11 @@ from vahak.models import (
     JobTarget,
     Page,
     PageCopy,
+    ScheduleRun,
     Source,
     SourceRateLimit,
 )
-from vahak.services import exports, jobs, schedules, settings, storage, trail
+from vahak.services import exports, jobs, settings, sinks, storage, trail
 from vahak.services.access import get_owned, owned
 from vahak.state import AppState
 from vahak_protocol.common import StartMode
@@ -130,6 +132,15 @@ TOOLS: list[dict[str, Any]] = [
                 "kind": {"type": "string", "enum": ["interval", "cron"]},
                 "interval_seconds": {"type": "integer", "minimum": 60},
                 "cron_expr": {"type": "string"},
+                "timezone": {"type": "string"},
+                "jitter_seconds": {"type": "integer", "minimum": 0, "maximum": 3600},
+                "overlap_policy": {
+                    "type": "string",
+                    "enum": ["skip", "allow", "queue", "cancel_previous"],
+                },
+                "misfire_policy": {"type": "string", "enum": ["skip", "run_once", "catchup"]},
+                "misfire_grace_seconds": {"type": "integer", "minimum": 1},
+                "max_consecutive_failures": {"type": "integer", "minimum": 1},
                 "urls": {"type": "array", "items": {"type": "string"}},
                 "parameters": {"type": "object"},
                 "on_complete_export_format": {"type": "string", "enum": ["zip", "jsonl"]},
@@ -145,6 +156,19 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "properties": {"schedule_id": {"type": "string"}},
+            "required": ["schedule_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "list_schedule_runs",
+        "description": "List recent execution and skip history for a schedule.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "schedule_id": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
             "required": ["schedule_id"],
             "additionalProperties": False,
         },
@@ -279,7 +303,7 @@ async def _call_tool(
             webhook = args.get("on_complete_webhook_url")
             async with state.db.write() as session:
                 if fmt or tgt_id or webhook:
-                    clean_wh = await schedules._validate_sink_fields(
+                    clean_wh = await sinks.validate_sink_fields(
                         session,
                         state,
                         org_id,
@@ -383,6 +407,11 @@ async def _call_tool(
 
         if name == "list_schedules":
             async with state.db.read() as session:
+                ent = await current_entitlements(session, state.config)
+                if not ent.features.scheduled_jobs:
+                    return _tool_text(
+                        "Scheduled jobs require an active Vahak Pro+ license.", is_error=True
+                    )
                 q = owned(JobSchedule, org_id)
                 if args.get("source_id"):
                     q = q.where(JobSchedule.source_id == UUID(str(args["source_id"])))
@@ -394,6 +423,11 @@ async def _call_tool(
 
         if name == "create_schedule":
             async with state.db.write() as session:
+                ent = await current_entitlements(session, state.config)
+                if not ent.features.scheduled_jobs:
+                    return _tool_text(
+                        "Scheduled jobs require an active Vahak Pro+ license.", is_error=True
+                    )
                 row = await schedules.create_schedule(
                     session,
                     state,
@@ -405,28 +439,62 @@ async def _call_tool(
                     urls=[str(u) for u in args.get("urls", [])],
                     interval_seconds=args.get("interval_seconds"),
                     cron_expr=args.get("cron_expr"),
+                    timezone_name=str(args.get("timezone") or "UTC"),
+                    jitter_seconds=int(args.get("jitter_seconds") or 0),
+                    overlap_policy=args.get("overlap_policy"),
+                    misfire_policy=str(args.get("misfire_policy") or "run_once"),
+                    misfire_grace_seconds=args.get("misfire_grace_seconds"),
+                    max_consecutive_failures=args.get("max_consecutive_failures"),
                     parameters=args.get("parameters"),
                     on_complete_export_format=args.get("on_complete_export_format"),
                     on_complete_webhook_url=args.get("on_complete_webhook_url"),
                 )
                 src = await get_owned(session, Source, org_id, row.source_id)
                 view = views.schedule(row, src.name)
+            state.wake_scheduler()
             state.hub.publish(org_id, "schedule", row.id)
             return _tool_text(view)
 
         if name == "trigger_schedule":
             sched_id = UUID(str(args["schedule_id"]))
             async with state.db.write() as session:
+                ent = await current_entitlements(session, state.config)
+                if not ent.features.scheduled_jobs:
+                    return _tool_text(
+                        "Scheduled jobs require an active Vahak Pro+ license.", is_error=True
+                    )
                 sched = await get_owned(session, JobSchedule, org_id, sched_id)
                 job = await schedules.trigger_schedule(
                     session, sched, utcnow(), user_id=user_id, force=True
                 )
+                assert job is not None
                 src = await get_owned(session, Source, org_id, sched.source_id)
                 view = views.job(job, src.name, await jobs.counts(session, org_id, job.id))
+            state.wake_scheduler()
             state.hub.publish(org_id, "job", job.id)
             if nudge is not None:
                 await nudge()
             return _tool_text(view)
+
+        if name == "list_schedule_runs":
+            sched_id = UUID(str(args["schedule_id"]))
+            limit = min(max(int(args.get("limit", 25)), 1), 100)
+            async with state.db.read() as session:
+                ent = await current_entitlements(session, state.config)
+                if not ent.features.scheduled_jobs:
+                    return _tool_text(
+                        "Scheduled jobs require an active Vahak Pro+ license.", is_error=True
+                    )
+                await get_owned(session, JobSchedule, org_id, sched_id)
+                rows = list(
+                    await session.scalars(
+                        owned(ScheduleRun, org_id)
+                        .where(ScheduleRun.schedule_id == sched_id)
+                        .order_by(ScheduleRun.created_at.desc(), ScheduleRun.id.desc())
+                        .limit(limit)
+                    )
+                )
+            return _tool_text({"runs": [views.schedule_run(r) for r in rows]})
 
         if name == "list_alerts":
             async with state.db.read() as session:

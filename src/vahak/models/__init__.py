@@ -11,6 +11,7 @@ from vahak.models.work import (
     JobSchedule,
     JobTarget,
     RateLimitState,
+    ScheduleRun,
     Source,
     SourceRateLimit,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "PurgeRequest",
     "RateLimitState",
     "RelayRequest",
+    "ScheduleRun",
     "Source",
     "SourceRateLimit",
     "StorageTarget",

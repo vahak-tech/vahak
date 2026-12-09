@@ -8,8 +8,11 @@ from vahak.commercial.keys import LicenseError, verify_license
 from vahak.commercial.models import Entitlements, FeatureFlags, LicenseClaims
 from vahak.ids import utcnow
 
-_PRO_FEATURES = FeatureFlags(alerts_webhooks=True, mcp_server=True, pro_recipes=True)
+_PRO_FEATURES = FeatureFlags(
+    scheduled_jobs=True, alerts_webhooks=True, mcp_server=True, pro_recipes=True
+)
 _TEAM_FEATURES = FeatureFlags(
+    scheduled_jobs=True,
     alerts_webhooks=True,
     mcp_server=True,
     pro_recipes=True,
@@ -20,6 +23,7 @@ _TEAM_FEATURES = FeatureFlags(
     multi_workspace=True,
 )
 _ENTERPRISE_FEATURES = FeatureFlags(
+    scheduled_jobs=True,
     alerts_webhooks=True,
     mcp_server=True,
     pro_recipes=True,

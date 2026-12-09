@@ -40,6 +40,7 @@ def test_migrations_in_order():
         "0008",
         "0009",
         "0010",
+        "0011",
     ]
 
 

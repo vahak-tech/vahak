@@ -2,6 +2,7 @@
 // CSRF token is kept in memory, never in browser storage.
 
 export type LicenseFeatures = {
+  scheduled_jobs: boolean;
   alerts_webhooks: boolean;
   mcp_server: boolean;
   pro_recipes: boolean;
@@ -195,17 +196,58 @@ export type JobSchedule = {
   kind: "interval" | "cron";
   interval_seconds: number | null;
   cron_expr: string | null;
+  timezone: string;
+  jitter_seconds: number;
+  starts_at: string | null;
+  ends_at: string | null;
+  max_runs: number | null;
+  run_count: number;
+  quiet_window_start: string | null;
+  quiet_window_end: string | null;
+  quiet_window_policy: "skip" | "defer";
   urls: string[];
   parameters: Record<string, unknown>;
   allow_concurrent: boolean;
+  overlap_policy: "skip" | "allow" | "queue" | "cancel_previous";
+  misfire_policy: "skip" | "run_once" | "catchup";
+  misfire_grace_seconds: number | null;
+  queued_runs: number;
+  max_consecutive_failures: number | null;
+  consecutive_failures: number;
+  last_status: string | null;
+  last_error: string | null;
+  paused_reason: string | null;
   on_complete_export_format: "zip" | "jsonl" | null;
   on_complete_storage_target_id: string | null;
   on_complete_webhook_url: string | null;
   has_webhook_secret: boolean;
+  next_slot_at: string | null;
   next_run_at: string;
   last_run_at: string | null;
   last_job_id: string | null;
   created_at: string;
+};
+
+export type ScheduleRun = {
+  id: string;
+  schedule_id: string;
+  job_id: string | null;
+  scheduled_for: string;
+  triggered_at: string;
+  finished_at: string | null;
+  trigger_kind: "scheduled" | "manual" | "catchup" | "queued";
+  outcome: "triggered" | "completed" | "partially_completed" | "failed" | "aborted" | "skipped";
+  skip_reason: string | null;
+  drift_ms: number | null;
+  resolved_parameters: Record<string, unknown>;
+  error: string | null;
+  created_at: string;
+};
+
+export type SchedulePreviewSlot = {
+  scheduled_for: string;
+  run_at: string;
+  local_time: string;
 };
 
 export type AlertChannel = {

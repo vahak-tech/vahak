@@ -243,7 +243,7 @@ class RateLimitState(Base):
 
 
 class JobSchedule(Base):
-    """Recurring interval or cron job trigger per source."""
+    """Recurring interval or cron job trigger per source (commercial Pro+ feature)."""
 
     __tablename__ = "job_schedules"
     __table_args__ = (
@@ -253,6 +253,9 @@ class JobSchedule(Base):
         tenant_fk("created_by_user_id", "users"),
         one_of("kind", ("interval", "cron")),
         one_of("on_complete_export_format", ("zip", "jsonl")),
+        one_of("quiet_window_policy", ("skip", "defer")),
+        one_of("overlap_policy", ("skip", "allow", "queue", "cancel_previous")),
+        one_of("misfire_policy", ("skip", "run_once", "catchup")),
         Index(None, "org_id", "source_id"),
         Index(None, "enabled", "next_run_at"),
     )
@@ -265,15 +268,67 @@ class JobSchedule(Base):
     kind: Mapped[str]
     interval_seconds: Mapped[int | None]
     cron_expr: Mapped[str | None] = mapped_column(String(120))
+    timezone: Mapped[str] = mapped_column(String(64), default="UTC")
+    jitter_seconds: Mapped[int] = mapped_column(default=0)
+    starts_at: Mapped[datetime | None]
+    ends_at: Mapped[datetime | None]
+    max_runs: Mapped[int | None]
+    run_count: Mapped[int] = mapped_column(default=0)
+    quiet_window_start: Mapped[str | None] = mapped_column(String(5))
+    quiet_window_end: Mapped[str | None] = mapped_column(String(5))
+    quiet_window_policy: Mapped[str] = mapped_column(default="skip")
     urls: Mapped[Any] = mapped_column(JSON, default=list)
     parameters: Mapped[Any] = mapped_column(JSON, default=dict)
     allow_concurrent: Mapped[bool] = mapped_column(default=False)
+    overlap_policy: Mapped[str] = mapped_column(default="skip")
+    misfire_policy: Mapped[str] = mapped_column(default="run_once")
+    misfire_grace_seconds: Mapped[int | None]
+    queued_runs: Mapped[int] = mapped_column(default=0)
+    max_consecutive_failures: Mapped[int | None]
+    consecutive_failures: Mapped[int] = mapped_column(default=0)
+    last_status: Mapped[str | None] = mapped_column(String(32))
+    last_error: Mapped[str | None] = mapped_column(String(500))
+    paused_reason: Mapped[str | None] = mapped_column(String(120))
     on_complete_export_format: Mapped[str | None]
     on_complete_storage_target_id: Mapped[UUID | None]
     on_complete_webhook_url: Mapped[str | None] = mapped_column(String(2048))
     on_complete_webhook_secret_ciphertext: Mapped[str | None]
+    next_slot_at: Mapped[datetime | None]
     next_run_at: Mapped[datetime]
     last_run_at: Mapped[datetime | None]
     last_job_id: Mapped[UUID | None]
     created_by_user_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = created_at()
+
+
+class ScheduleRun(Base):
+    """Execution and skip ledger for recurring job schedules."""
+
+    __tablename__ = "schedule_runs"
+    __table_args__ = (
+        tenant_key(),
+        tenant_fk("schedule_id", "job_schedules"),
+        tenant_fk("job_id", "jobs"),
+        one_of("trigger_kind", ("scheduled", "manual", "catchup", "queued")),
+        one_of(
+            "outcome",
+            ("triggered", "completed", "partially_completed", "failed", "aborted", "skipped"),
+        ),
+        Index(None, "org_id", "schedule_id", "scheduled_for"),
+        Index(None, "org_id", "job_id"),
+    )
+
+    id: Mapped[UUID] = pk()
+    org_id: Mapped[UUID] = org_column()
+    schedule_id: Mapped[UUID]
+    job_id: Mapped[UUID | None]
+    scheduled_for: Mapped[datetime]
+    triggered_at: Mapped[datetime]
+    finished_at: Mapped[datetime | None]
+    trigger_kind: Mapped[str]
+    outcome: Mapped[str]
+    skip_reason: Mapped[str | None] = mapped_column(String(120))
+    drift_ms: Mapped[int | None]
+    resolved_parameters: Mapped[Any] = mapped_column(JSON, default=dict)
+    error: Mapped[str | None] = mapped_column(String(500))
     created_at: Mapped[datetime] = created_at()

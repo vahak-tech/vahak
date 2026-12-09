@@ -14,6 +14,7 @@ import { absolute, words } from "@/lib/utils";
 type LicenseResponse = { installed: boolean; license: Entitlements };
 
 const FEATURE_LABELS: [keyof Entitlements["features"], string][] = [
+  ["scheduled_jobs", "Scheduled Jobs & Cron Engine (Pro)"],
   ["alerts_webhooks", "Alerts & Webhooks (Pro)"],
   ["mcp_server", "MCP Server (Pro)"],
   ["pro_recipes", "Pro Pipeline Recipes (Pro)"],

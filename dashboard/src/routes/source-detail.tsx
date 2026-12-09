@@ -1,8 +1,14 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { AlertTriangle, ArrowLeft, Play, Plus, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Plus, Trash2, X } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import {
+  ProScheduleNotice,
+  ScheduleFormDialog,
+  ScheduleRunsDialog,
+  SchedulesTable,
+} from "@/components/app/schedules";
 import { BlockPolicyField } from "@/components/app/source-fields";
 import { StatusBadge } from "@/components/app/status";
 import { CountBar } from "@/components/app/visuals";
@@ -36,7 +42,7 @@ import {
   type StorageTarget,
 } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
-import { useReadOnly } from "@/lib/session";
+import { useReadOnly, useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
 import { hostOf, plural, words } from "@/lib/utils";
 
@@ -59,7 +65,9 @@ function writeDismissed(keys: string[]) {
 export function SourceDetail() {
   const { id = "" } = useParams();
   const navigate = useNavigate();
+  const { me } = useSession();
   const readOnly = useReadOnly();
+  const scheduledJobsLicensed = Boolean(me.entitlements?.features.scheduled_jobs);
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
   const [editing, setEditing] = useState(false);
   const [archiving, setArchiving] = useState(false);
@@ -73,7 +81,9 @@ export function SourceDetail() {
         api<{ jobs: Job[] }>("GET", "/jobs"),
         api<{ entries: HostState[] }>("GET", "/rate-state"),
         api<{ targets: StorageTarget[] }>("GET", "/storage-targets"),
-        api<{ schedules: JobSchedule[] }>("GET", `/schedules?source_id=${id}`),
+        scheduledJobsLicensed
+          ? api<{ schedules: JobSchedule[] }>("GET", `/schedules?source_id=${id}`)
+          : Promise.resolve({ schedules: [] as JobSchedule[] }),
       ]);
       return {
         source,
@@ -89,7 +99,8 @@ export function SourceDetail() {
         (c.type === "source" && c.id === id) ||
         c.type === "job" ||
         c.type === "storage_target" ||
-        c.type === "schedule",
+        c.type === "schedule" ||
+        c.type === "license",
     },
   );
 
@@ -192,7 +203,13 @@ export function SourceDetail() {
       <RulesSection source={source} onChanged={reload} />
       <PolicySection source={source} onSaved={reload} />
       <StorageSection source={source} targets={targets} onSaved={reload} />
-      <SchedulesSection source={source} schedules={data.schedules} onChanged={reload} />
+      <SchedulesSection
+        source={source}
+        targets={targets}
+        schedules={data.schedules}
+        licensed={scheduledJobsLicensed}
+        onChanged={reload}
+      />
       <StartJobSection source={source} />
 
       <Section title="Jobs for this source">
@@ -885,252 +902,73 @@ function EditDialog({
 
 function SchedulesSection({
   source,
+  targets,
   schedules,
+  licensed,
   onChanged,
 }: {
   source: Source;
+  targets: StorageTarget[];
   schedules: JobSchedule[];
+  licensed: boolean;
   onChanged: () => void;
 }) {
   const readOnly = useReadOnly();
-  const [creating, setCreating] = useState(false);
-  const { busy, run } = useAction();
+  const [formOpen, setFormOpen] = useState(false);
+  const [editing, setEditing] = useState<JobSchedule | null>(null);
+  const [historyFor, setHistoryFor] = useState<JobSchedule | null>(null);
 
   return (
     <Section
       title="Schedules"
-      description="Run this source automatically on an interval or 5-field UTC cron expression."
+      description="Run this source automatically on a timezone-aware cron or interval schedule."
       actions={
-        !readOnly && (
-          <WriteButton variant="outline" size="sm" onClick={() => setCreating(true)}>
+        !readOnly &&
+        licensed && (
+          <WriteButton
+            variant="outline"
+            size="sm"
+            onClick={() => {
+              setEditing(null);
+              setFormOpen(true);
+            }}
+          >
             <Plus /> Add schedule
           </WriteButton>
         )
       }
     >
-      {schedules.length === 0 ? (
+      {!licensed ? (
+        <ProScheduleNotice />
+      ) : schedules.length === 0 ? (
         <p className="text-sm text-muted-foreground">No recurring schedules configured.</p>
       ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Name</TableHead>
-              <TableHead>Cadence</TableHead>
-              <TableHead>Next run</TableHead>
-              <TableHead>Enabled</TableHead>
-              <TableHead />
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {schedules.map((s) => (
-              <TableRow key={s.id}>
-                <TableCell className="font-medium">
-                  <div>{s.name}</div>
-                  <div className="text-xs text-muted-foreground">
-                    {plural(s.urls.length, "page")}
-                    {s.on_complete_export_format ? ` · auto-${s.on_complete_export_format}` : ""}
-                  </div>
-                </TableCell>
-                <TableCell className="mono text-xs">
-                  {s.kind === "cron" ? s.cron_expr : `every ${s.interval_seconds}s`}
-                </TableCell>
-                <TableCell className="text-xs">
-                  <Ago value={s.next_run_at} />
-                </TableCell>
-                <TableCell>
-                  <Switch
-                    checked={s.enabled}
-                    disabled={busy || readOnly}
-                    onCheckedChange={async (checked) => {
-                      await run(
-                        () => api("PATCH", `/schedules/${s.id}`, { enabled: checked }),
-                        checked ? "Schedule enabled." : "Schedule paused.",
-                      );
-                      onChanged();
-                    }}
-                  />
-                </TableCell>
-                <TableCell className="text-right">
-                  {!readOnly && (
-                    <div className="inline-flex gap-1">
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy || !source.instruction}
-                        onClick={async () => {
-                          await run(() => api("POST", `/schedules/${s.id}/run`), "Triggered schedule.");
-                          onChanged();
-                        }}
-                      >
-                        <Play className="size-3.5" /> Run now
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        disabled={busy}
-                        onClick={async () => {
-                          await run(() => api("DELETE", `/schedules/${s.id}`), "Schedule deleted.");
-                          onChanged();
-                        }}
-                        aria-label={`Delete ${s.name}`}
-                      >
-                        <Trash2 className="size-3.5" />
-                      </Button>
-                    </div>
-                  )}
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
+        <SchedulesTable
+          schedules={schedules}
+          sources={[source]}
+          readOnly={readOnly}
+          onChanged={onChanged}
+          onEdit={(s) => {
+            setEditing(s);
+            setFormOpen(true);
+          }}
+          onHistory={(s) => setHistoryFor(s)}
+        />
       )}
-      <NewScheduleDialog source={source} open={creating} onOpenChange={setCreating} onCreated={onChanged} />
+      {licensed && (
+        <>
+          <ScheduleFormDialog
+            sources={[source]}
+            fixedSourceId={source.id}
+            targets={targets}
+            editing={editing}
+            open={formOpen}
+            onOpenChange={setFormOpen}
+            onSaved={onChanged}
+          />
+          <ScheduleRunsDialog schedule={historyFor} onOpenChange={(o) => !o && setHistoryFor(null)} />
+        </>
+      )}
     </Section>
-  );
-}
-
-function NewScheduleDialog({
-  source,
-  open,
-  onOpenChange,
-  onCreated,
-}: {
-  source: Source;
-  open: boolean;
-  onOpenChange: (open: boolean) => void;
-  onCreated: () => void;
-}) {
-  const [name, setName] = useState("");
-  const [kind, setKind] = useState<"cron" | "interval">("cron");
-  const [cronExpr, setCronExpr] = useState("0 * * * *");
-  const [intervalSec, setIntervalSec] = useState("3600");
-  const [urlsText, setUrlsText] = useState("");
-  const [exportFmt, setExportFmt] = useState("none");
-  const [webhookUrl, setWebhookUrl] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  async function submit(e: FormEvent) {
-    e.preventDefault();
-    setError(null);
-    const urls = urlsText.split("\n").map((l) => l.trim()).filter(Boolean);
-    if (urls.length === 0) {
-      setError("Enter at least one URL.");
-      return;
-    }
-    setBusy(true);
-    try {
-      await api("POST", "/schedules", {
-        source_id: source.id,
-        name: name.trim(),
-        kind,
-        ...(kind === "cron"
-          ? { cron_expr: cronExpr.trim() }
-          : { interval_seconds: Number(intervalSec) || 3600 }),
-        urls,
-        ...(exportFmt !== "none" ? { on_complete_export_format: exportFmt } : {}),
-        ...(webhookUrl.trim() ? { on_complete_webhook_url: webhookUrl.trim() } : {}),
-      });
-      toast.done("Schedule created.");
-      onCreated();
-      onOpenChange(false);
-      setName("");
-      setUrlsText("");
-      setWebhookUrl("");
-    } catch (problem) {
-      setError(errorText(problem));
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-lg">
-        <form onSubmit={submit} className="grid gap-4">
-          <DialogHeader>
-            <DialogTitle>New schedule for {source.name}</DialogTitle>
-            <DialogDescription>Automatically queue runs and optional completion sinks.</DialogDescription>
-          </DialogHeader>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="sched-name">Name</Label>
-              <Input id="sched-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="Hourly docs sync" required />
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="sched-kind">Mode</Label>
-              <Select
-                items={{ cron: "Cron (UTC)", interval: "Interval (seconds)" }}
-                value={kind}
-                onValueChange={(v) => v && setKind(v as typeof kind)}
-              >
-                <SelectTrigger id="sched-kind">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="cron">Cron (UTC)</SelectItem>
-                  <SelectItem value="interval">Interval (seconds)</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-          </div>
-          {kind === "cron" ? (
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="sched-cron">Cron expression (min hour dom month dow)</Label>
-              <Input id="sched-cron" value={cronExpr} onChange={(e) => setCronExpr(e.target.value)} placeholder="0 * * * *" required />
-            </div>
-          ) : (
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="sched-interval">Interval seconds (min 60)</Label>
-              <Input id="sched-interval" type="number" min={60} value={intervalSec} onChange={(e) => setIntervalSec(e.target.value)} required />
-            </div>
-          )}
-          <div className="flex flex-col gap-1.5">
-            <Label htmlFor="sched-urls">URLs (one per line)</Label>
-            <Textarea
-              id="sched-urls"
-              value={urlsText}
-              onChange={(e) => setUrlsText(e.target.value)}
-              placeholder={`${source.base_url.replace(/\/$/, "")}/docs`}
-              className="min-h-20 font-mono text-xs"
-              required
-            />
-          </div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="sched-export">Auto-export on finish</Label>
-              <Select
-                items={{ none: "Off", jsonl: "JSONL", zip: "ZIP" }}
-                value={exportFmt}
-                onValueChange={(v) => v && setExportFmt(v as string)}
-              >
-                <SelectTrigger id="sched-export">
-                  <SelectValue />
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">Off</SelectItem>
-                  <SelectItem value="jsonl">JSONL</SelectItem>
-                  <SelectItem value="zip">ZIP</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <div className="flex flex-col gap-1.5">
-              <Label htmlFor="sched-webhook">Completion webhook URL (optional)</Label>
-              <Input id="sched-webhook" value={webhookUrl} onChange={(e) => setWebhookUrl(e.target.value)} placeholder="https://api.example.com/ingest" />
-            </div>
-          </div>
-          {error && (
-            <p role="alert" className="text-sm text-bad">
-              {error}
-            </p>
-          )}
-          <DialogFooter>
-            <Button type="submit" disabled={busy}>
-              Create schedule
-            </Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
   );
 }

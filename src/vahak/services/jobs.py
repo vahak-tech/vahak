@@ -111,6 +111,10 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
             )
             if follow_up is not None:
                 await _maybe_start_follow_up(session, job, follow_up)
+    if job.schedule_id is not None:
+        from vahak.commercial import schedules
+
+        await schedules.on_job_finished(session, job, status)
 
 
 def _effective_instruction(

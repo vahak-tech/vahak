@@ -13,6 +13,7 @@ import { Login } from "@/routes/login";
 import { NotFound } from "@/routes/not-found";
 import { Overview } from "@/routes/overview";
 import { Protected, Root } from "@/routes/root";
+import { Schedules } from "@/routes/schedules";
 import { SourceDetail } from "@/routes/source-detail";
 import { Sources } from "@/routes/sources";
 import { Storage } from "@/routes/storage";
@@ -36,6 +37,7 @@ export const router = createBrowserRouter([
           { path: "bundles/:id", Component: BundleDetail },
           { path: "jobs", Component: Jobs },
           { path: "jobs/:id", Component: JobDetail },
+          { path: "schedules", Component: Schedules },
           { path: "hosts", Component: Hosts },
           { path: "storage", Component: Storage },
           { path: "alerts", Component: Alerts },

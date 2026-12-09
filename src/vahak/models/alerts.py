@@ -16,6 +16,9 @@ ALERT_EVENTS = (
     "job_failed",
     "host_blocked",
     "device_offline",
+    "schedule_failed",
+    "schedule_paused",
+    "schedule_skipped",
 )
 
 

@@ -24,10 +24,10 @@ from vahak.commercial import mcp
 from vahak.commercial.keys import LicenseError, sign_license
 from vahak.commercial.mcp import server as mcp_server
 from vahak.commercial.models import LicenseClaims
+from vahak.commercial.schedules import cron
 from vahak.config import Config
 from vahak.ids import utcnow
 from vahak.models import User
-from vahak.services import cron
 from vahak.tasks import reaper
 
 
@@ -69,6 +69,13 @@ def test_cron_parser_handles_ranges_steps_aliases_and_dow():
 
 
 async def test_schedules_cron_interval_reaper_and_concurrency_guard(admin, make_vahan, state):
+    # Unlicensed Community server blocks /api/schedules* with 403 license_required.
+    unlicensed = await admin.get("/api/schedules")
+    assert unlicensed.status_code == 403
+    assert unlicensed.json()["error"]["code"] == "license_required"
+
+    await _enable_pro_license(admin, state)
+
     source = (
         await admin.post(
             "/api/sources",

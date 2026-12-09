@@ -1,5 +1,6 @@
 """Vahak commercial licensing package."""
 
+from vahak.commercial import schedules
 from vahak.commercial.api import router
 from vahak.commercial.guard import SeatLimitError, ensure_seat_available, require_feature
 from vahak.commercial.models import Edition, Entitlements, FeatureFlags, LicenseClaims, LicenseState
@@ -18,4 +19,5 @@ __all__ = [
     "remove_license",
     "require_feature",
     "router",
+    "schedules",
 ]

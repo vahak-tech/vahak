@@ -32,6 +32,9 @@ const ALL_EVENTS = [
   { id: "job_failed", label: "Job failed / partial" },
   { id: "host_blocked", label: "Host blocked" },
   { id: "device_offline", label: "Device offline" },
+  { id: "schedule_failed", label: "Schedule run failed" },
+  { id: "schedule_paused", label: "Schedule auto-paused" },
+  { id: "schedule_skipped", label: "Schedule run skipped" },
 ];
 
 export function Alerts() {

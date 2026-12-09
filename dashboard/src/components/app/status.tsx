@@ -42,6 +42,8 @@ const TONES: Record<string, Tone> = {
   sent: "good",
   grace: "warn",
   unlicensed: "idle",
+  triggered: "live",
+  skipped: "idle",
 };
 
 const STYLES: Record<Tone, string> = {

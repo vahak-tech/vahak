@@ -9,6 +9,7 @@ from vahak.api import deps
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError
 from vahak.commercial.keys import LicenseError
+from vahak.commercial.schedules.api import router as schedules_router
 from vahak.commercial.store import (
     current_entitlements,
     current_token,
@@ -18,6 +19,7 @@ from vahak.commercial.store import (
 from vahak_protocol.errors import ErrorCode
 
 router = APIRouter(prefix="/api", dependencies=[Depends(deps.admin)])
+router.include_router(schedules_router)
 Who = Depends(deps.admin)
 
 
@@ -50,6 +52,7 @@ async def put_license(body: InstallLicenseInput, request: Request, who: Admin = 
             )
         except LicenseError as exc:
             raise ApiError(ErrorCode.invalid_request, str(exc)) from exc
+    state.wake_scheduler()
     state.hub.publish(who.org_id, "license", None)
     return {"installed": True, "license": ent.model_dump(mode="json")}
 
@@ -59,5 +62,6 @@ async def delete_license(request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.write() as session:
         ent = await remove_license(session, org_id=who.org_id, user_id=who.user.id)
+    state.wake_scheduler()
     state.hub.publish(who.org_id, "license", None)
     return {"installed": False, "license": ent.model_dump(mode="json")}

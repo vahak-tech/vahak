@@ -3,15 +3,19 @@
 import logging
 import os
 from pathlib import Path
+from uuid import UUID
 
 import typer
+from sqlalchemy import select
 
 from vahak import commercial, setup, signing
 from vahak.auth.passwords import RULE
-from vahak.commercial import mcp
+from vahak.commercial import mcp, schedules
 from vahak.commercial.keys import LicenseError
 from vahak.config import Config
 from vahak.db import Database
+from vahak.ids import utcnow
+from vahak.models import JobSchedule, ScheduleRun
 from vahak.services import settings
 
 app = typer.Typer(
@@ -27,6 +31,8 @@ bundle_app = typer.Typer(no_args_is_help=True, help="Sign and add script bundles
 app.add_typer(bundle_app, name="bundle")
 license_app = typer.Typer(no_args_is_help=True, help="Manage commercial license keys.")
 app.add_typer(license_app, name="license")
+schedule_app = typer.Typer(no_args_is_help=True, help="Inspect or trigger Pro job schedules.")
+app.add_typer(schedule_app, name="schedule")
 
 
 def _password(env: str, prompt: str) -> str:
@@ -360,6 +366,117 @@ def license_remove() -> None:
 
     ent = setup.run(_run())
     typer.echo(f"Removed. Active edition: {ent.edition} ({ent.status}).")
+
+
+@schedule_app.command("list")
+def schedule_list() -> None:
+    """List recurring commercial job schedules."""
+    config = Config.from_env()
+
+    async def _run():
+        db = Database(config.database_url)
+        try:
+            async with db.read() as session:
+                ent = await commercial.current_entitlements(session, config)
+                if not ent.features.scheduled_jobs:
+                    raise LicenseError(
+                        "Scheduled jobs require an active Vahak Pro, Team, or Enterprise license."
+                    )
+                return list(
+                    await session.scalars(
+                        select(JobSchedule).order_by(JobSchedule.next_run_at, JobSchedule.id)
+                    )
+                )
+        finally:
+            await db.dispose()
+
+    try:
+        rows = setup.run(_run())
+    except LicenseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not rows:
+        typer.echo("No schedules configured.")
+        return
+    for row in rows:
+        cadence = row.cron_expr if row.kind == "cron" else f"every {row.interval_seconds}s"
+        state_lbl = "enabled" if row.enabled else f"paused ({row.paused_reason or 'manual'})"
+        typer.echo(
+            f"{row.id} | {row.name} | {cadence} ({row.timezone}) | {state_lbl} | "
+            f"next={row.next_run_at.isoformat()} | runs={row.run_count}"
+        )
+
+
+@schedule_app.command("runs")
+def schedule_runs(schedule_id: str, limit: int = typer.Option(20, min=1, max=100)) -> None:
+    """Show recent execution history for a schedule."""
+    config = Config.from_env()
+    sid = UUID(schedule_id)
+
+    async def _run():
+        db = Database(config.database_url)
+        try:
+            async with db.read() as session:
+                ent = await commercial.current_entitlements(session, config)
+                if not ent.features.scheduled_jobs:
+                    raise LicenseError(
+                        "Scheduled jobs require an active Vahak Pro, Team, or Enterprise license."
+                    )
+                return list(
+                    await session.scalars(
+                        select(ScheduleRun)
+                        .where(ScheduleRun.schedule_id == sid)
+                        .order_by(ScheduleRun.created_at.desc(), ScheduleRun.id.desc())
+                        .limit(limit)
+                    )
+                )
+        finally:
+            await db.dispose()
+
+    try:
+        rows = setup.run(_run())
+    except LicenseError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    if not rows:
+        typer.echo("No schedule runs recorded.")
+        return
+    for run in rows:
+        detail = f"skip={run.skip_reason}" if run.skip_reason else f"job={run.job_id}"
+        typer.echo(
+            f"{run.triggered_at.isoformat()} | {run.trigger_kind} | {run.outcome} | "
+            f"drift={run.drift_ms}ms | {detail}"
+        )
+
+
+@schedule_app.command("run")
+def schedule_trigger(schedule_id: str) -> None:
+    """Trigger a commercial job schedule immediately."""
+    config = Config.from_env()
+    sid = UUID(schedule_id)
+
+    async def _run():
+        db = Database(config.database_url)
+        try:
+            async with db.write() as session:
+                ent = await commercial.current_entitlements(session, config)
+                if not ent.features.scheduled_jobs:
+                    raise LicenseError(
+                        "Scheduled jobs require an active Vahak Pro, Team, or Enterprise license."
+                    )
+                sched = await session.get(JobSchedule, sid)
+                if sched is None:
+                    raise ValueError(f"Schedule {sid} not found.")
+                return await schedules.trigger_schedule(session, sched, utcnow(), force=True)
+        finally:
+            await db.dispose()
+
+    try:
+        job = setup.run(_run())
+    except (LicenseError, ValueError) as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(1) from exc
+    typer.echo(f"Triggered schedule {sid} -> job {job.id} ({job.status}).")
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 """What one running server holds."""
 
+import asyncio
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -19,8 +20,12 @@ class AppState:
     hub: Hub = field(default_factory=Hub)
     memory: RateMemory = field(default_factory=RateMemory)
     limits: Limits = field(default_factory=Limits)
+    schedule_wake: asyncio.Event = field(default_factory=asyncio.Event)
     s3_transport: Any = None
     alert_transport: Any = None
+
+    def wake_scheduler(self) -> None:
+        self.schedule_wake.set()
 
     @classmethod
     def open(cls, config: Config) -> "AppState":

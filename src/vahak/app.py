@@ -46,13 +46,16 @@ def create_app(config: Config) -> FastAPI:
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
         await setup.check_ready(config, state.db)
-        task = asyncio.create_task(reaper.run_forever(state))
+        reaper_task = asyncio.create_task(reaper.run_forever(state))
+        sched_task = asyncio.create_task(commercial.schedules.run_forever(state))
         try:
             yield
         finally:
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
+            for bg in (reaper_task, sched_task):
+                bg.cancel()
+            for bg in (reaper_task, sched_task):
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bg
             state.hub.close_all()
             await state.db.dispose()
 

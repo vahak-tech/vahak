@@ -30,7 +30,6 @@ from vahak.models import (
     Export,
     Heartbeat,
     Job,
-    JobSchedule,
     JobTarget,
     Page,
     PageCopy,
@@ -50,8 +49,8 @@ from vahak.services import (
     pairing,
     purges,
     rate_limits,
-    schedules,
     settings,
+    sinks,
     source_state,
     storage,
     trail,
@@ -169,37 +168,6 @@ class NewJob(Strict):
     parent_job_id: UUID | None = None
     start_mode: StartMode = StartMode.after_endpoints
     parameters: dict | None = None
-    on_complete_export_format: Literal["zip", "jsonl"] | None = None
-    on_complete_storage_target_id: UUID | None = None
-    on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
-    on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
-
-
-class NewSchedule(Strict):
-    source_id: UUID
-    name: str = Field(min_length=1, max_length=120)
-    kind: Literal["interval", "cron"]
-    interval_seconds: int | None = Field(default=None, ge=60, le=31_536_000)
-    cron_expr: str | None = Field(default=None, max_length=120)
-    urls: list[str] = Field(min_length=1, max_length=10_000)
-    parameters: dict | None = None
-    allow_concurrent: bool = False
-    enabled: bool = True
-    on_complete_export_format: Literal["zip", "jsonl"] | None = None
-    on_complete_storage_target_id: UUID | None = None
-    on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
-    on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
-
-
-class ScheduleChange(Strict):
-    name: str | None = Field(default=None, min_length=1, max_length=120)
-    enabled: bool | None = None
-    kind: Literal["interval", "cron"] | None = None
-    interval_seconds: int | None = Field(default=None, ge=60, le=31_536_000)
-    cron_expr: str | None = Field(default=None, max_length=120)
-    urls: list[str] | None = Field(default=None, min_length=1, max_length=10_000)
-    parameters: dict | None = None
-    allow_concurrent: bool | None = None
     on_complete_export_format: Literal["zip", "jsonl"] | None = None
     on_complete_storage_target_id: UUID | None = None
     on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
@@ -1005,7 +973,7 @@ async def _announce(request: Request, org_id: UUID, job_id: UUID, *, nudge: bool
 async def create_job(body: NewJob, request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.write() as session:
-        clean_webhook = await schedules._validate_sink_fields(
+        clean_webhook = await sinks.validate_sink_fields(
             session,
             state,
             who.org_id,
@@ -1639,131 +1607,6 @@ async def live_feed(request: Request, who: Admin = Who):
         ping=state.config.ping_interval_s,
         ping_message_factory=lambda: ServerSentEvent(comment="ping"),
     )
-
-
-# --- schedules ---------------------------------------------------------------
-
-
-@router.get("/schedules")
-async def list_schedules(
-    request: Request,
-    source_id: UUID | None = None,
-    who: Admin = Who,
-):
-    async with app_state(request).db.read() as session:
-        q = owned(JobSchedule, who.org_id)
-        if source_id is not None:
-            await get_owned(session, Source, who.org_id, source_id)
-            q = q.where(JobSchedule.source_id == source_id)
-        rows = list(await session.scalars(q.order_by(JobSchedule.created_at.desc())))
-        src_names = {s.id: s.name for s in await session.scalars(owned(Source, who.org_id))}
-        return {"schedules": [views.schedule(r, src_names.get(r.source_id, "")) for r in rows]}
-
-
-@router.post("/schedules", status_code=201)
-async def create_schedule(body: NewSchedule, request: Request, who: Admin = Who):
-    state = app_state(request)
-    async with state.db.write() as session:
-        row = await schedules.create_schedule(
-            session,
-            state,
-            org_id=who.org_id,
-            user_id=who.user.id,
-            source_id=body.source_id,
-            name=body.name,
-            kind=body.kind,
-            urls=body.urls,
-            interval_seconds=body.interval_seconds,
-            cron_expr=body.cron_expr,
-            parameters=body.parameters,
-            allow_concurrent=body.allow_concurrent,
-            enabled=body.enabled,
-            on_complete_export_format=body.on_complete_export_format,
-            on_complete_storage_target_id=body.on_complete_storage_target_id,
-            on_complete_webhook_url=body.on_complete_webhook_url,
-            on_complete_webhook_secret=body.on_complete_webhook_secret,
-        )
-        src = await get_owned(session, Source, who.org_id, row.source_id)
-        trail.record(
-            session,
-            who.org_id,
-            "schedule_created",
-            actor_type="user",
-            actor_id=who.user.id,
-            object_type="schedule",
-            object_id=row.id,
-            kind=row.kind,
-        )
-        view = views.schedule(row, src.name)
-    state.hub.publish(who.org_id, "schedule", row.id)
-    return view
-
-
-@router.get("/schedules/{schedule_id}")
-async def get_schedule(schedule_id: UUID, request: Request, who: Admin = Who):
-    async with app_state(request).db.read() as session:
-        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
-        src = await get_owned(session, Source, who.org_id, row.source_id)
-        return views.schedule(row, src.name)
-
-
-@router.patch("/schedules/{schedule_id}")
-async def patch_schedule(
-    schedule_id: UUID, body: ScheduleChange, request: Request, who: Admin = Who
-):
-    state = app_state(request)
-    async with state.db.write() as session:
-        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
-        await schedules.update_schedule(
-            session,
-            state,
-            row,
-            name=body.name,
-            enabled=body.enabled,
-            kind=body.kind,
-            interval_seconds=body.interval_seconds,
-            cron_expr=body.cron_expr,
-            urls=body.urls,
-            parameters=body.parameters,
-            allow_concurrent=body.allow_concurrent,
-            on_complete_export_format=body.on_complete_export_format,
-            on_complete_storage_target_id=body.on_complete_storage_target_id,
-            on_complete_webhook_url=body.on_complete_webhook_url,
-            on_complete_webhook_secret=body.on_complete_webhook_secret,
-            fields_set=body.model_fields_set,
-        )
-        src = await get_owned(session, Source, who.org_id, row.source_id)
-        view = views.schedule(row, src.name)
-    state.hub.publish(who.org_id, "schedule", schedule_id)
-    return view
-
-
-@router.post("/schedules/{schedule_id}/run")
-async def trigger_schedule_now(schedule_id: UUID, request: Request, who: Admin = Who):
-    state = app_state(request)
-    async with state.db.write() as session:
-        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
-        job = await schedules.trigger_schedule(
-            session, row, utcnow(), user_id=who.user.id, force=True
-        )
-        view = await _job_view(session, who.org_id, job)
-    await _announce(request, who.org_id, job.id, nudge=True)
-    state.hub.publish(who.org_id, "schedule", schedule_id)
-    return view
-
-
-@router.delete("/schedules/{schedule_id}", status_code=204)
-async def delete_schedule(schedule_id: UUID, request: Request, who: Admin = Who):
-    state = app_state(request)
-    async with state.db.write() as session:
-        row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
-        for job_row in await session.scalars(
-            owned(Job, who.org_id).where(Job.schedule_id == schedule_id)
-        ):
-            job_row.schedule_id = None
-        await session.delete(row)
-    state.hub.publish(who.org_id, "schedule", schedule_id)
-    return Response(status_code=204)
 
 
 # --- alerts (Pro+) -----------------------------------------------------------

@@ -12,14 +12,38 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vahak.api.errors import ApiError
 from vahak.commercial import alerts
 from vahak.ids import new_id, utcnow
-from vahak.models import Export, Job, Page, PageCopy
+from vahak.models import Export, Job, Page, PageCopy, StorageTarget
 from vahak.services import exports, settings, trail
 from vahak.services.access import get_owned, owned
 from vahak.state import AppState
 from vahak_protocol.common import JobStatus
+from vahak_protocol.errors import ErrorCode
 
 log = logging.getLogger("vahak.sinks")
 WAIT_FOR_OFFLOAD = timedelta(seconds=60)
+
+
+async def validate_sink_fields(
+    session: AsyncSession,
+    state: AppState,
+    org_id: UUID,
+    *,
+    fmt: str | None,
+    storage_target_id: UUID | None,
+    webhook_url: str | None,
+) -> str | None:
+    if fmt is not None and fmt not in ("zip", "jsonl"):
+        raise ApiError(
+            ErrorCode.invalid_request, "on_complete_export_format must be 'zip' or 'jsonl'."
+        )
+    if storage_target_id is not None:
+        target = await get_owned(session, StorageTarget, org_id, storage_target_id)
+        if target.archived_at is not None:
+            raise ApiError(ErrorCode.conflict, "Storage target is archived.")
+    if webhook_url:
+        allow_private = bool(await settings.get(session, settings.ALLOW_PRIVATE_STORAGE))
+        return alerts.validate_webhook_url(webhook_url, allow_private=allow_private, state=state)
+    return None
 
 
 async def _job_ready_for_sink(session: AsyncSession, job: Job, *, force: bool) -> bool:

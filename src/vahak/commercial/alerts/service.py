@@ -76,6 +76,22 @@ def _format_summary(event_type: str, data: dict[str, Any]) -> str:
         return f"[Vahak] Host blocked: {data.get('host', '?')} from {data.get('egress_ip', '?')}"
     if event_type == "device_offline":
         return f"[Vahak] Device offline: {data.get('device_name', '?')}"
+    if event_type == "schedule_failed":
+        return (
+            f"[Vahak] Schedule '{data.get('schedule_name', '?')}' failed "
+            f"({data.get('consecutive_failures', 1)} consecutive failure(s)): "
+            f"{data.get('error', 'error')}"
+        )
+    if event_type == "schedule_paused":
+        return (
+            f"[Vahak] Schedule '{data.get('schedule_name', '?')}' auto-paused: "
+            f"{data.get('reason', 'paused')}"
+        )
+    if event_type == "schedule_skipped":
+        return (
+            f"[Vahak] Schedule '{data.get('schedule_name', '?')}' skipped: "
+            f"{data.get('reason', 'skipped')}"
+        )
     return f"[Vahak] Event {event_type}"
 
 

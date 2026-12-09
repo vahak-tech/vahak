@@ -391,6 +391,7 @@ async def apply(
         completed_job = {
             "job_id": str(job.id),
             "source_id": str(job.source_id),
+            "schedule_id": str(job.schedule_id) if job.schedule_id else None,
             "status": job.status,
             "total_pages": job.total_pages,
             "total_failed_urls": job.total_failed_urls,

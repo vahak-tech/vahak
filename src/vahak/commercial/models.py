@@ -61,6 +61,7 @@ class LicenseClaims(BaseModel):
 class FeatureFlags(BaseModel):
     """Capability switches derived from the active license edition."""
 
+    scheduled_jobs: bool = False
     alerts_webhooks: bool = False
     mcp_server: bool = False
     pro_recipes: bool = False

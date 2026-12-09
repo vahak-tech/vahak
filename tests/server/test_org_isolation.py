@@ -224,6 +224,13 @@ async def test_the_other_org_gets_404_on_every_route_with_an_id(two_orgs):
             assert response.status_code == 404, (method, route.path, response.text)
             tried += 1
     assert tried > 15
+    assert (await b.get(f"/api/schedules/{ids['schedule_id']}")).status_code == 404
+    assert (await b.get(f"/api/schedules/{ids['schedule_id']}/runs")).status_code == 404
+    assert (
+        await b.patch(f"/api/schedules/{ids['schedule_id']}", json={"name": "hijack"})
+    ).status_code == 404
+    assert (await b.post(f"/api/schedules/{ids['schedule_id']}/run")).status_code == 404
+    assert (await b.delete(f"/api/schedules/{ids['schedule_id']}")).status_code == 404
     assert (await b.get(f"/api/pages?job_id={ids['job_id']}")).status_code == 404
     made = await b.post(
         "/api/jobs", json={"source_id": ids["source_id"], "urls": ["https://x.example.com/"]}

@@ -232,6 +232,36 @@ async def attempt_result(
             outcome.completed_job,
             source_id=UUID(outcome.completed_job["source_id"]),
         )
+        sched_id_raw = outcome.completed_job.get("schedule_id")
+        if sched_id_raw:
+            sched_id = UUID(sched_id_raw)
+            state.hub.publish(org_id, "schedule", sched_id)
+            state.wake_scheduler()
+            if outcome.completed_job["status"] != "completed":
+                from vahak.models import JobSchedule
+
+                async with state.db.read() as session:
+                    sched_row = await session.get(JobSchedule, sched_id)
+                if sched_row is not None:
+                    paused_by_fail = (
+                        not sched_row.enabled and sched_row.paused_reason == "consecutive_failures"
+                    )
+                    sched_ev = "schedule_paused" if paused_by_fail else "schedule_failed"
+                    await alerts.emit_event(
+                        state,
+                        org_id,
+                        sched_ev,
+                        {
+                            "schedule_id": str(sched_row.id),
+                            "schedule_name": sched_row.name,
+                            "source_id": str(sched_row.source_id),
+                            "job_id": outcome.completed_job["job_id"],
+                            "reason": sched_row.paused_reason or outcome.completed_job["status"],
+                            "consecutive_failures": sched_row.consecutive_failures,
+                            "error": sched_row.last_error,
+                        },
+                        source_id=sched_row.source_id,
+                    )
         if outcome.completed_job["has_sink"]:
             await sinks.finalize_job_sink(state, org_id, outcome.job_id)
     if outcome.lost:

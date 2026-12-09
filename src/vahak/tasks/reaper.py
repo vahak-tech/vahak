@@ -7,7 +7,7 @@ from datetime import datetime, timedelta
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from vahak.commercial import alerts
+from vahak.commercial import alerts, schedules
 from vahak.ids import utcnow
 from vahak.models import (
     AdminSession,
@@ -28,7 +28,6 @@ from vahak.services import (
     commands,
     jobs,
     rate_limits,
-    schedules,
     settings,
     sinks,
     source_state,
@@ -285,7 +284,7 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
     ended_hosts: set[str] = set()
     expired_relays: list[RelayRequest] = []
     push_cmds: list[DeviceCommand] = []
-    scheduled_jobs: list[Job] = []
+    schedule_pass = schedules.DuePassResult()
     offline_devices: list[dict] = []
     async with state.db.write() as session:
         lost = await close_lost(session, timedelta(seconds=state.config.lost_after_s), now)
@@ -307,7 +306,7 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
             ended_hosts.add(row.name)
         expired_relays = await prune(session, now)
         push_cmds = await _run_periodic_offloads(session, state, now)
-        scheduled_jobs = await schedules.run_due_schedules(session, now)
+        schedule_pass = await schedules.run_due_schedules(session, now, state=state)
         offline_devices = await _detect_offline_devices(
             session, timedelta(seconds=state.config.offline_after_s), now
         )
@@ -330,10 +329,6 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
     for attempt in lost:
         state.hub.publish(attempt.org_id, "attempt", attempt.id)
         state.hub.publish(attempt.org_id, "job", attempt.job_id)
-    for job in scheduled_jobs:
-        state.hub.publish(job.org_id, "job", job.id)
-        if job.schedule_id:
-            state.hub.publish(job.org_id, "schedule", job.schedule_id)
     for info in offline_devices:
         await alerts.emit_event(
             state,
@@ -342,12 +337,12 @@ async def run_once(state, now: datetime | None = None) -> list[Attempt]:
             {k: v for k, v in info.items() if k != "org_id"},
         )
         state.hub.publish(info["org_id"], "device", info["device_id"])
+    await schedules.dispatch_pass_effects(state, schedule_pass)
     await sinks.process_pending_sinks(state, now)
-    nudge_orgs = {a.org_id for a in lost} | {j.org_id for j in scheduled_jobs}
-    if nudge_orgs:
+    if lost:
         from vahak.services.nudge import job_available
 
-        for org_id in nudge_orgs:
+        for org_id in {a.org_id for a in lost}:
             await job_available(state, org_id)
     state.limits.prune()
     return lost
