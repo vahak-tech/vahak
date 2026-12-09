@@ -193,7 +193,7 @@ async def test_robots_is_honoured_end_to_end(server, pilot, site, make_machine, 
     site.routes["/robots.txt"] = Reply(body=b"User-agent: *\nDisallow: /no\n")
     await make_machine("polite")
     job = await start_job(pilot, [site.url("/no/entry"), site.url("/yes")], interval_ms=100)
-    detail = await eventually(job_reaches(pilot, job["id"], "completed"))
+    detail = await eventually(job_reaches(pilot, job["id"], "partially_completed"))
     assert detail["counts"] == {"blocked": 1, "succeeded": 1}
     assert "/no/entry" not in site.paths()
     async with server.state.db.read() as session:

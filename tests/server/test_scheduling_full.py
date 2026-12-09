@@ -446,13 +446,9 @@ async def test_misfire_overlap_policies_wakeup_and_failure_circuit_breaker(
     # Complete first_job via real Vahan with 500 error -> marks failure #1, clears active,
     # AND next due pass immediately drains queued run!
     vahan = await make_vahan("sched-worker")
-    g1 = await vahan.post("/v1/attempts/next", json={})
-    assert g1.status_code == 200
-    att1 = g1.json()["attempt"]["id"]
-    await vahan.post(
-        f"/v1/attempts/{att1}/result",
-        json={"status": "failed", "kind": "navigation", "http_status": 500, "error": "http_500"},
-    )
+    g1 = (await vahan.next()).json()
+    att1 = g1["attempt"]["id"]
+    await vahan.result(att1, status="failed", kind="navigation", http_status=500, error="http_500")
 
     drained = await schedules.run_due_pass(state, now=q_due + timedelta(seconds=80))
     assert len(drained.jobs) == 1
@@ -472,13 +468,9 @@ async def test_misfire_overlap_policies_wakeup_and_failure_circuit_breaker(
     assert second_job["status"] == "aborted"
 
     # Complete third_job with failure -> consecutive_failures hits 2 -> auto-pauses & alerts.
-    g3 = await vahan.post("/v1/attempts/next", json={})
-    assert g3.status_code == 200
-    att3 = g3.json()["attempt"]["id"]
-    await vahan.post(
-        f"/v1/attempts/{att3}/result",
-        json={"status": "failed", "kind": "navigation", "http_status": 500, "error": "http_500"},
-    )
+    g3 = (await vahan.next()).json()
+    att3 = g3["attempt"]["id"]
+    await vahan.result(att3, status="failed", kind="navigation", http_status=500, error="http_500")
 
     paused_view = (await admin.get(f"/api/schedules/{q_sched['id']}")).json()
     assert paused_view["enabled"] is False
