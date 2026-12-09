@@ -40,7 +40,9 @@ class _SyntheticDstTz(tzinfo):
     def _is_dst_utc(self, utc_dt: datetime) -> bool:
         naive_utc = utc_dt.replace(tzinfo=None)
         return (
-            self.SPRING_UTC.replace(tzinfo=None) <= naive_utc < self.FALL_UTC.replace(tzinfo=None)
+            self.SPRING_UTC.replace(tzinfo=None)
+            <= naive_utc
+            < self.FALL_UTC.replace(tzinfo=None)
         )
 
     def utcoffset(self, dt: datetime | None) -> timedelta:
@@ -76,7 +78,9 @@ class _SyntheticDstTz(tzinfo):
 async def _enable_pro_license(admin, state) -> str:
     priv = Ed25519PrivateKey.generate()
     pub = base64.b64encode(
-        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+        priv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
     ).decode("ascii")
     state.config = dataclasses.replace(state.config, license_public_key=pub)
     token = sign_license(
@@ -104,7 +108,9 @@ async def _create_bundled_source(admin, state, name: str = "SchedSrc") -> dict:
         )
     ).json()
     async with state.db.write() as session:
-        src_row = await session.scalar(select(Source).where(Source.id == UUID(src["id"])))
+        src_row = await session.scalar(
+            select(Source).where(Source.id == UUID(src["id"]))
+        )
         assert src_row is not None
         bundle = Bundle(
             org_id=src_row.org_id,
@@ -178,7 +184,9 @@ def test_cron_named_fields_offsets_and_dst_handling():
     )
 
 
-async def test_commercial_gating_preview_and_cli_for_schedules(admin, state, monkeypatch):
+async def test_commercial_gating_preview_and_cli_for_schedules(
+    admin, state, monkeypatch
+):
     # Community unlicensed blocks all /api/schedules* endpoints + CLI.
     for method, path, payload in (
         ("GET", "/api/schedules", None),
@@ -193,7 +201,9 @@ async def test_commercial_gating_preview_and_cli_for_schedules(admin, state, mon
         assert res.json()["error"]["code"] == "license_required"
 
     monkeypatch.setattr(Config, "from_env", classmethod(lambda cls: state.config))
-    cli_denied = await asyncio.to_thread(CliRunner().invoke, cli_app, ["schedule", "list"])
+    cli_denied = await asyncio.to_thread(
+        CliRunner().invoke, cli_app, ["schedule", "list"]
+    )
     assert cli_denied.exit_code == 1
     assert "Scheduled jobs require an active Vahak Pro" in cli_denied.output
 
@@ -223,7 +233,9 @@ async def test_commercial_gating_preview_and_cli_for_schedules(admin, state, mon
             "kind": "cron",
             "cron_expr": "0 9 * * *",
             "timezone": "UTC+05:30",
-            "urls": ["https://sched.example.com/feed?d={{local_date}}&n={{run_number}}"],
+            "urls": [
+                "https://sched.example.com/feed?d={{local_date}}&n={{run_number}}"
+            ],
             "parameters": {"slot": "{{scheduled_for}}", "prev": "{{previous_run_at}}"},
         },
     )
@@ -239,11 +251,15 @@ async def test_commercial_gating_preview_and_cli_for_schedules(admin, state, mon
     state.config = dataclasses.replace(state.config, license_public_key=good_pub)
 
     # Now CLI schedule list/run/runs succeed.
-    cli_list = await asyncio.to_thread(CliRunner().invoke, cli_app, ["schedule", "list"])
+    cli_list = await asyncio.to_thread(
+        CliRunner().invoke, cli_app, ["schedule", "list"]
+    )
     assert cli_list.exit_code == 0, cli_list.output
     assert "Morning Sync" in cli_list.output
 
-    cli_run = await asyncio.to_thread(CliRunner().invoke, cli_app, ["schedule", "run", sched["id"]])
+    cli_run = await asyncio.to_thread(
+        CliRunner().invoke, cli_app, ["schedule", "run", sched["id"]]
+    )
     assert cli_run.exit_code == 0, cli_run.output
 
     cli_runs = await asyncio.to_thread(
@@ -253,7 +269,9 @@ async def test_commercial_gating_preview_and_cli_for_schedules(admin, state, mon
     assert "manual" in cli_runs.output
 
 
-async def test_drift_free_slots_jitter_quiet_windows_bounds_and_dynamic_payloads(admin, state):
+async def test_drift_free_slots_jitter_quiet_windows_bounds_and_dynamic_payloads(
+    admin, state
+):
     await _enable_pro_license(admin, state)
     src = await _create_bundled_source(admin, state, "WindowSrc")
 
@@ -386,9 +404,13 @@ async def test_misfire_overlap_policies_wakeup_and_failure_circuit_breaker(
     ).json()
     first_due = datetime.fromisoformat(catchup_sched["next_run_at"])
     # Jump 3.5 minutes forward -> should catch up 3 slots (+current 4th).
-    catchup_res = await schedules.run_due_pass(state, now=first_due + timedelta(seconds=190))
+    catchup_res = await schedules.run_due_pass(
+        state, now=first_due + timedelta(seconds=190)
+    )
     assert len(catchup_res.jobs) == 4
-    c_runs = (await admin.get(f"/api/schedules/{catchup_sched['id']}/runs")).json()["runs"]
+    c_runs = (await admin.get(f"/api/schedules/{catchup_sched['id']}/runs")).json()[
+        "runs"
+    ]
     assert {r["trigger_kind"] for r in c_runs} == {"catchup", "scheduled"}
 
     # Clean up catchup schedule before testing single-active overlap & failure policies.
@@ -412,7 +434,9 @@ async def test_misfire_overlap_policies_wakeup_and_failure_circuit_breaker(
     m_due = datetime.fromisoformat(misfire_sched["next_run_at"])
     m_res = await schedules.run_due_pass(state, now=m_due + timedelta(seconds=90))
     assert m_res.jobs == []
-    m_runs = (await admin.get(f"/api/schedules/{misfire_sched['id']}/runs")).json()["runs"]
+    m_runs = (await admin.get(f"/api/schedules/{misfire_sched['id']}/runs")).json()[
+        "runs"
+    ]
     assert m_runs[0]["skip_reason"] == "misfire_skipped"
     await admin.delete(f"/api/schedules/{misfire_sched['id']}")
 
@@ -444,33 +468,40 @@ async def test_misfire_overlap_policies_wakeup_and_failure_circuit_breaker(
     assert mid["queued_runs"] == 1
 
     # Complete first_job via real Vahan with 500 error -> marks failure #1, clears active,
-    # AND next due pass immediately drains queued run!
+    # and background wakeup (or next due pass) drains the queued run!
     vahan = await make_vahan("sched-worker")
-    g1 = (await vahan.next()).json()
+    g1 = (await vahan.next(job_id=str(first_job_id))).json()
     att1 = g1["attempt"]["id"]
-    await vahan.result(att1, status="failed", kind="navigation", http_status=500, error="http_500")
+    await vahan.result(
+        att1, status="failed", kind="navigation", http_status=500, error="http_500"
+    )
 
-    drained = await schedules.run_due_pass(state, now=q_due + timedelta(seconds=80))
-    assert len(drained.jobs) == 1
-    second_job_id = drained.jobs[0].id
-    assert second_job_id != first_job_id
+    await schedules.run_due_pass(state, now=q_due + timedelta(seconds=80))
     d_runs = (await admin.get(f"/api/schedules/{q_sched['id']}/runs")).json()["runs"]
-    assert d_runs[0]["trigger_kind"] == "queued"
+    queued_run = next((r for r in d_runs if r["trigger_kind"] == "queued"), None)
+    assert queued_run is not None and queued_run["job_id"] is not None
+    second_job_id = queued_run["job_id"]
+    assert UUID(second_job_id) != first_job_id
 
     # Switch to cancel_previous -> aborts second_job and starts third_job immediately!
-    await admin.patch(f"/api/schedules/{q_sched['id']}", json={"overlap_policy": "cancel_previous"})
+    await admin.patch(
+        f"/api/schedules/{q_sched['id']}", json={"overlap_policy": "cancel_previous"}
+    )
     q_next = datetime.fromisoformat(
         (await admin.get(f"/api/schedules/{q_sched['id']}")).json()["next_run_at"]
     )
     r3 = await schedules.run_due_pass(state, now=q_next + timedelta(seconds=5))
     assert len(r3.jobs) == 1
+    third_job_id = r3.jobs[0].id
     second_job = (await admin.get(f"/api/jobs/{second_job_id}")).json()
     assert second_job["status"] == "aborted"
 
     # Complete third_job with failure -> consecutive_failures hits 2 -> auto-pauses & alerts.
-    g3 = (await vahan.next()).json()
+    g3 = (await vahan.next(job_id=str(third_job_id))).json()
     att3 = g3["attempt"]["id"]
-    await vahan.result(att3, status="failed", kind="navigation", http_status=500, error="http_500")
+    await vahan.result(
+        att3, status="failed", kind="navigation", http_status=500, error="http_500"
+    )
 
     paused_view = (await admin.get(f"/api/schedules/{q_sched['id']}")).json()
     assert paused_view["enabled"] is False
@@ -479,7 +510,9 @@ async def test_misfire_overlap_policies_wakeup_and_failure_circuit_breaker(
     assert any(a["event"] == "schedule_paused" for a in received_alerts)
 
     # Re-enabling clears paused_reason and resets consecutive_failures, and precision wakeup works.
-    resumed = (await admin.patch(f"/api/schedules/{q_sched['id']}", json={"enabled": True})).json()
+    resumed = (
+        await admin.patch(f"/api/schedules/{q_sched['id']}", json={"enabled": True})
+    ).json()
     assert resumed["enabled"] is True
     assert resumed["paused_reason"] is None
     assert resumed["consecutive_failures"] == 0
