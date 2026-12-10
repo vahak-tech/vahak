@@ -287,6 +287,23 @@ export type StorageTarget = {
   archived_at: string | null;
 };
 
+export type BundleRecipe = {
+  id: string;
+  title: string;
+  summary: string;
+  runtime: "standard" | "browser";
+  tags: string[];
+  manifest: Record<string, unknown>;
+  script: string;
+  readme: string;
+};
+
+export type SeedDiscoveryResult = {
+  kind: "sitemap" | "sitemapindex" | "rss" | "atom";
+  urls: string[];
+  total: number;
+};
+
 export type ExportRecord = {
   id: string;
   job_id: string | null;

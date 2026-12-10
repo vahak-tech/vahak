@@ -1,8 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
-import { Upload } from "lucide-react";
+import { Code2, Download, Sparkles, Upload } from "lucide-react";
 import { Ago, CopyButton, WriteButton } from "@/components/app/helpers";
-import { EmptyState, ErrorState, LoadingRows, PageHeader } from "@/components/app/page";
+import { EmptyState, ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { StatusBadge } from "@/components/app/status";
 import { Button } from "@/components/ui/button";
 import {
@@ -16,7 +16,9 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
-import { api, errorText, fieldProblems, uploadBundle, type Bundle } from "@/lib/api";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { api, errorText, fieldProblems, uploadBundle, type Bundle, type BundleRecipe } from "@/lib/api";
+import { download } from "@/lib/download";
 import { invalidateAll, isType, useQuery } from "@/lib/query";
 import { useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
@@ -41,10 +43,16 @@ export function ExpiryBadge({ value }: { value: string | null }) {
 export function Bundles() {
   const { me } = useSession();
   const [adding, setAdding] = useState(false);
+  const [activeRecipe, setActiveRecipe] = useState<BundleRecipe | null>(null);
   const { data, error, loading, reload } = useQuery("bundles", () => api<{ bundles: Bundle[] }>("GET", "/bundles"), {
     on: isType("bundle", "source"),
   });
+  const { data: recipesData } = useQuery(
+    "bundle-recipes",
+    () => api<{ recipes: BundleRecipe[] }>("GET", "/bundles/recipes"),
+  );
   const bundles = data?.bundles ?? [];
+  const recipes = recipesData?.recipes ?? [];
 
   return (
     <>
@@ -133,8 +141,109 @@ export function Bundles() {
           </Table>
         )
       )}
+      <Section
+        title="Starter Recipes"
+        description="Official templates compatible with every Vahan 0.1.0 node. Initialize locally with `vahak bundle init <template>`, customize, then sign and upload."
+      >
+        <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          {recipes.map((recipe) => (
+            <div key={recipe.id} className="flex flex-col justify-between gap-3 rounded-lg border border-border bg-card p-4">
+              <div className="space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <h3 className="text-sm font-semibold">{recipe.title}</h3>
+                  <StatusBadge
+                    value={recipe.runtime === "browser" ? "live" : "ok"}
+                    label={recipe.runtime === "browser" ? "Chromium" : "Standard"}
+                  />
+                </div>
+                <p className="text-xs text-muted-foreground">{recipe.summary}</p>
+                <div className="flex flex-wrap gap-1">
+                  {recipe.tags.map((tag) => (
+                    <span key={tag} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
+                      {tag}
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <div className="space-y-2 border-t border-border pt-2.5">
+                <div className="flex items-center justify-between gap-2 rounded bg-muted/60 px-2 py-1 font-mono text-[11px]">
+                  <span className="truncate">vahak bundle init {recipe.id}</span>
+                  <CopyButton text={`vahak bundle init ${recipe.id}`} />
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <Button type="button" size="sm" variant="outline" onClick={() => setActiveRecipe(recipe)}>
+                    <Code2 className="size-3.5" /> Inspect &amp; Download
+                  </Button>
+                  <Link to="/sources" className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground">
+                    <Sparkles className="size-3" /> Sources
+                  </Link>
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      </Section>
+
       <UploadDialog open={adding} onOpenChange={setAdding} onAdded={reload} />
+      <RecipeDialog recipe={activeRecipe} onClose={() => setActiveRecipe(null)} />
     </>
+  );
+}
+
+function RecipeDialog({ recipe, onClose }: { recipe: BundleRecipe | null; onClose: () => void }) {
+  const [fileTab, setFileTab] = useState<"script" | "manifest" | "readme">("script");
+  const manifestText = recipe ? JSON.stringify(recipe.manifest, null, 2) + "\n" : "";
+  const shown =
+    fileTab === "script" ? recipe?.script ?? "" : fileTab === "manifest" ? manifestText : recipe?.readme ?? "";
+
+  return (
+    <Dialog open={recipe !== null} onOpenChange={(open) => !open && onClose()}>
+      <DialogContent className="sm:max-w-3xl">
+        <DialogHeader>
+          <DialogTitle>{recipe?.title}</DialogTitle>
+          <DialogDescription>
+            Scaffold locally with <code>vahak bundle init {recipe?.id}</code>, or download the starter files below and run{" "}
+            <code>vahak bundle sign .</code>.
+          </DialogDescription>
+        </DialogHeader>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <Tabs value={fileTab} onValueChange={(v) => setFileTab(v as "script" | "manifest" | "readme")}>
+            <TabsList>
+              <TabsTrigger value="script">script.py</TabsTrigger>
+              <TabsTrigger value="manifest">manifest.json</TabsTrigger>
+              <TabsTrigger value="readme">README.md</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          <CopyButton text={shown} />
+        </div>
+        <pre className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs">
+          {shown}
+        </pre>
+        <DialogFooter>
+          {recipe && (
+            <>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => download(`${recipe.id}-script.py`, recipe.script, "text/x-python")}
+              >
+                <Download className="size-3.5" /> script.py
+              </Button>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => download(`${recipe.id}-manifest.json`, manifestText, "application/json")}
+              >
+                <Download className="size-3.5" /> manifest.json
+              </Button>
+            </>
+          )}
+          <Button type="button" onClick={onClose}>
+            Close
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 

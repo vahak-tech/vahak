@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Plus, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Plus, Rss, Trash2, X } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import { mergeUrlLines, SeedImporterDialog } from "@/components/app/seed-importer";
 import {
   ChangeBadge,
   ChangeFilterBar,
@@ -911,6 +912,7 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
   const [storageTargetId, setStorageTargetId] = useState<string>("none");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [importingSeeds, setImportingSeeds] = useState(false);
   const [now, setNow] = useState(true);
   const [problems, setProblems] = useState<string[]>([]);
   const { busy, run } = useAction();
@@ -966,6 +968,17 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
     <Section
       title="Start a job"
       description="One address per line. Each page runs once inside its container sandbox; failed pages are not retried automatically."
+      actions={
+        <WriteButton
+          type="button"
+          variant="outline"
+          size="sm"
+          disabled={!source.instruction}
+          onClick={() => setImportingSeeds(true)}
+        >
+          <Rss className="size-3.5" /> Import sitemap / RSS
+        </WriteButton>
+      }
     >
       <form onSubmit={submit} className="grid max-w-2xl gap-3">
         <Textarea
@@ -1080,6 +1093,12 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
           {!source.instruction && <span className="text-sm text-muted-foreground">Choose a script first.</span>}
         </div>
       </form>
+      <SeedImporterDialog
+        open={importingSeeds}
+        onOpenChange={setImportingSeeds}
+        defaultFeedUrl={`${source.base_url.replace(/\/$/, "")}/sitemap.xml`}
+        onImport={(incoming) => setText((prev) => mergeUrlLines(prev, incoming))}
+      />
     </Section>
   );
 }

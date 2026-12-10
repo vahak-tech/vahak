@@ -1,8 +1,9 @@
 import { useState, type FormEvent } from "react";
 import { Link, useNavigate } from "react-router";
-import { AlertTriangle, Plus } from "lucide-react";
+import { AlertTriangle, Plus, Sparkles } from "lucide-react";
 import { Ago, WriteButton } from "@/components/app/helpers";
 import { EmptyState, ErrorState, LoadingRows, PageHeader } from "@/components/app/page";
+import { PipelineWizardDialog } from "@/components/app/pipeline-wizard";
 import { StatusBadge } from "@/components/app/status";
 import { BlockPolicyField } from "@/components/app/source-fields";
 import { Button } from "@/components/ui/button";
@@ -33,6 +34,7 @@ export function describeRules(source: Source): string {
 export function Sources() {
   const readOnly = useReadOnly();
   const [adding, setAdding] = useState(false);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const { data, error, loading, reload } = useQuery(
     "sources",
     async () => {
@@ -58,9 +60,14 @@ export function Sources() {
         title="Sources"
         description="A site you fetch from, the script that reads it, and how politely it is asked."
         actions={
-          <WriteButton onClick={() => setAdding(true)}>
-            <Plus /> New source
-          </WriteButton>
+          <div className="flex flex-wrap gap-2">
+            <WriteButton variant="outline" onClick={() => setWizardOpen(true)}>
+              <Sparkles /> New pipeline
+            </WriteButton>
+            <WriteButton onClick={() => setAdding(true)}>
+              <Plus /> New source
+            </WriteButton>
+          </div>
         }
       />
       {error && !data && <ErrorState error={error} retry={reload} />}
@@ -134,6 +141,12 @@ export function Sources() {
         )
       )}
       <NewSourceDialog open={adding} onOpenChange={setAdding} />
+      <PipelineWizardDialog
+        open={wizardOpen}
+        onOpenChange={setWizardOpen}
+        bundles={data?.bundles ?? []}
+        onCreated={reload}
+      />
     </>
   );
 }
