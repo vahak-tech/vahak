@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Download } from "lucide-react";
 import { StatusBadge } from "@/components/app/status";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,7 @@ import {
 } from "@/components/ui/dialog";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { fetchBinary, type PageRecord } from "@/lib/api";
+import { api, fetchBinary, type PageDiffResponse, type PageRecord } from "@/lib/api";
 import { downloadBlob } from "@/lib/download";
 import { bytes, shortHash } from "@/lib/utils";
 
@@ -22,12 +22,12 @@ export type PreviewMode = "json" | "table" | "markdown" | "raw";
 export type PagePreviewState = {
   page: PageRecord;
   text: string;
+  artifacts?: { name: string; text: string }[];
 };
 
 export type PageDiffState = {
   page: PageRecord;
-  currentText: string;
-  previousText: string;
+  serverDiff: PageDiffResponse;
 };
 
 export const CHANGE_FILTERS: { value: ChangeFilter; label: string }[] = [
@@ -401,14 +401,27 @@ export function PagePreviewDialog({
   onDownload: (page: PageRecord) => void;
 }) {
   const [mode, setMode] = useState<PreviewMode>("raw");
+  const [activeArtifact, setActiveArtifact] = useState<string>("primary");
 
   useEffect(() => {
-    if (preview) setMode(detectInitialMode(preview.text));
+    if (preview) {
+      setActiveArtifact(preview.artifacts?.[0]?.name ?? "primary");
+      setMode(detectInitialMode(preview.artifacts?.[0]?.text ?? preview.text));
+    }
   }, [preview]);
 
-  const parsed = useMemo(() => (preview ? tryParseJson(preview.text) : { ok: false as const }), [preview]);
+  const activeText = useMemo(() => {
+    if (!preview) return "";
+    if (preview.artifacts?.length) {
+      const found = preview.artifacts.find((a) => a.name === activeArtifact);
+      if (found) return found.text;
+    }
+    return preview.text;
+  }, [preview, activeArtifact]);
+
+  const parsed = useMemo(() => (preview ? tryParseJson(activeText) : { ok: false as const }), [preview, activeText]);
   const prettyJson = useMemo(() => (parsed.ok ? JSON.stringify(parsed.value, null, 2) : null), [parsed]);
-  const tableData = useMemo(() => (preview ? extractTable(parsed, preview.text) : null), [parsed, preview]);
+  const tableData = useMemo(() => (preview ? extractTable(parsed, activeText) : null), [parsed, preview, activeText]);
   const markdownSource = useMemo(() => {
     if (!preview) return "";
     if (parsed.ok && isPlainRecord(parsed.value)) {
@@ -417,8 +430,8 @@ export function PagePreviewDialog({
         if (typeof val === "string" && val.trim()) return val;
       }
     }
-    return preview.text;
-  }, [parsed, preview]);
+    return activeText;
+  }, [parsed, preview, activeText]);
 
   return (
     <Dialog open={preview !== null} onOpenChange={(open) => !open && onClose()}>
@@ -441,6 +454,26 @@ export function PagePreviewDialog({
           </TabsList>
         </Tabs>
 
+        {preview?.artifacts && preview.artifacts.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <span className="text-muted-foreground">Artifact:</span>
+            {preview.artifacts.map((art) => (
+              <Button
+                key={art.name}
+                type="button"
+                size="xs"
+                variant={activeArtifact === art.name ? "default" : "outline"}
+                onClick={() => {
+                  setActiveArtifact(art.name);
+                  setMode(detectInitialMode(art.text));
+                }}
+              >
+                {art.name}
+              </Button>
+            ))}
+          </div>
+        )}
+
         {mode === "json" && (
           prettyJson !== null ? (
             <pre className="max-h-[58vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">
@@ -450,7 +483,7 @@ export function PagePreviewDialog({
             <div className="space-y-2">
               <p className="text-xs text-muted-foreground">Payload is not valid JSON. Showing raw text.</p>
               <pre className="max-h-[54vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">
-                {preview?.text}
+                {activeText}
               </pre>
             </div>
           )
@@ -504,7 +537,7 @@ export function PagePreviewDialog({
 
         {mode === "raw" && (
           <pre className="max-h-[58vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">
-            {preview?.text}
+            {activeText}
           </pre>
         )}
 
@@ -521,82 +554,25 @@ export function PagePreviewDialog({
   );
 }
 
-type DiffLine = {
-  kind: "same" | "add" | "remove";
-  text: string;
-};
-
-const MAX_LCS_LINES = 1500;
-
-function computeLineDiff(beforeText: string, afterText: string): { lines: DiffLine[]; truncated: boolean } {
-  const a = beforeText.split(/\r?\n/);
-  const b = afterText.split(/\r?\n/);
-  const truncated = a.length > MAX_LCS_LINES || b.length > MAX_LCS_LINES;
-  const left = truncated ? a.slice(0, MAX_LCS_LINES) : a;
-  const right = truncated ? b.slice(0, MAX_LCS_LINES) : b;
-
-  // Trim shared prefix/suffix before running DP to keep memory O(changed^2) small.
-  let prefix = 0;
-  while (prefix < left.length && prefix < right.length && left[prefix] === right[prefix]) prefix++;
-  let suffix = 0;
-  while (
-    suffix < left.length - prefix &&
-    suffix < right.length - prefix &&
-    left[left.length - 1 - suffix] === right[right.length - 1 - suffix]
-  ) {
-    suffix++;
-  }
-
-  const out: DiffLine[] = [];
-  for (let i = 0; i < prefix; i++) out.push({ kind: "same", text: left[i] });
-
-  const midA = left.slice(prefix, left.length - suffix);
-  const midB = right.slice(prefix, right.length - suffix);
-  const n = midA.length;
-  const m = midB.length;
-
-  if (n * m > 250_000) {
-    for (const line of midA) out.push({ kind: "remove", text: line });
-    for (const line of midB) out.push({ kind: "add", text: line });
-  } else {
-    const dp = new Int32Array((n + 1) * (m + 1));
-    const cols = m + 1;
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        if (midA[i] === midB[j]) {
-          dp[i * cols + j] = 1 + dp[(i + 1) * cols + (j + 1)];
-        } else {
-          const down = dp[(i + 1) * cols + j];
-          const rightVal = dp[i * cols + (j + 1)];
-          dp[i * cols + j] = down >= rightVal ? down : rightVal;
-        }
-      }
-    }
-    let i = 0;
-    let j = 0;
-    while (i < n && j < m) {
-      if (midA[i] === midB[j]) {
-        out.push({ kind: "same", text: midA[i] });
-        i++;
-        j++;
-      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)]) {
-        out.push({ kind: "remove", text: midA[i] });
-        i++;
-      } else {
-        out.push({ kind: "add", text: midB[j] });
-        j++;
-      }
-    }
-    while (i < n) out.push({ kind: "remove", text: midA[i++] });
-    while (j < m) out.push({ kind: "add", text: midB[j++] });
-  }
-
-  for (let i = left.length - suffix; i < left.length; i++) out.push({ kind: "same", text: left[i] });
-  return { lines: out, truncated };
-}
-
 export async function loadPagePreview(page: PageRecord): Promise<PagePreviewState> {
-  const { blob } = await fetchBinary(`/pages/${page.id}/content`);
+  const { blob, contentType } = await fetchBinary(`/pages/${page.id}/content`);
+  if (contentType.includes("application/zip")) {
+    const candidates = ["result.json", "document.md", "content.md"];
+    const settled = await Promise.all(
+      candidates.map(async (name) => {
+        try {
+          const part = await fetchBinary(`/pages/${page.id}/content?file=${encodeURIComponent(name)}`);
+          return { name, text: await part.blob.text() };
+        } catch {
+          return null;
+        }
+      }),
+    );
+    const artifacts = settled.filter((item): item is { name: string; text: string } => item !== null);
+    if (artifacts.length > 0) {
+      return { page, text: artifacts[0].text, artifacts };
+    }
+  }
   return { page, text: await blob.text() };
 }
 
@@ -604,12 +580,8 @@ export async function loadPageDiff(page: PageRecord): Promise<PageDiffState> {
   if (!page.previous_page_id) {
     throw new Error("No previous version recorded for this page.");
   }
-  const [curr, prev] = await Promise.all([
-    fetchBinary(`/pages/${page.id}/content`),
-    fetchBinary(`/pages/${page.previous_page_id}/content`),
-  ]);
-  const [currentText, previousText] = await Promise.all([curr.blob.text(), prev.blob.text()]);
-  return { page, currentText, previousText };
+  const serverDiff = await api<PageDiffResponse>("GET", `/pages/${page.id}/diff?context=3`);
+  return { page, serverDiff };
 }
 
 export async function downloadPageContent(page: PageRecord): Promise<void> {
@@ -626,31 +598,10 @@ export function PageDiffDialog({
   onClose: () => void;
   onDownload: (page: PageRecord) => void;
 }) {
-  const [normalizeJson, setNormalizeJson] = useState(true);
-
-  const normalized = useMemo(() => {
-    if (!diff) return { before: "", after: "", jsonNormalized: false };
-    if (normalizeJson) {
-      const pBefore = tryParseJson(diff.previousText);
-      const pAfter = tryParseJson(diff.currentText);
-      if (pBefore.ok && pAfter.ok) {
-        return {
-          before: JSON.stringify(pBefore.value, null, 2),
-          after: JSON.stringify(pAfter.value, null, 2),
-          jsonNormalized: true,
-        };
-      }
-    }
-    return { before: diff.previousText, after: diff.currentText, jsonNormalized: false };
-  }, [diff, normalizeJson]);
-
-  const result = useMemo(
-    () => (diff ? computeLineDiff(normalized.before, normalized.after) : { lines: [], truncated: false }),
-    [diff, normalized],
-  );
-
-  const added = result.lines.filter((l) => l.kind === "add").length;
-  const removed = result.lines.filter((l) => l.kind === "remove").length;
+  const d = diff?.serverDiff ?? null;
+  const added = d?.added_lines ?? 0;
+  const removed = d?.removed_lines ?? 0;
+  const jsonDiff = d?.json_diff ?? null;
 
   return (
     <Dialog open={diff !== null} onOpenChange={(open) => !open && onClose()}>
@@ -664,52 +615,95 @@ export function PageDiffDialog({
               {diff?.page.previous_hash ? shortHash(diff.page.previous_hash) : "prev"} →{" "}
               {diff?.page.content_hash ? shortHash(diff.page.content_hash) : "curr"}
             </span>
+            {diff?.page.required_tag && (
+              <span className="rounded bg-muted px-1.5 py-0.5 font-mono">
+                [{diff.page.required_tag}]
+              </span>
+            )}
             <span className="text-good">+{added} added</span>
             <span className="text-bad">-{removed} removed</span>
-            {result.truncated && <span>(truncated to first {MAX_LCS_LINES} lines)</span>}
+            {d?.truncated && <span>(truncated)</span>}
           </DialogDescription>
         </DialogHeader>
 
-        <div className="flex items-center justify-between gap-2 text-xs text-muted-foreground">
-          <span>
-            Comparing <span className="mono">{diff?.page.previous_page_id?.slice(0, 8)}</span> →{" "}
-            <span className="mono">{diff?.page.id.slice(0, 8)}</span>
-          </span>
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={() => setNormalizeJson((v) => !v)}
-          >
-            {normalizeJson ? "Show raw diff" : "Format JSON diff"}
-          </Button>
-        </div>
+        {jsonDiff && jsonDiff.total_changes > 0 && (
+          <div className="max-h-48 overflow-auto rounded-md border">
+            <div className="border-b bg-muted/40 px-3 py-1.5 text-xs font-medium">
+              JSON field changes ({jsonDiff.total_changes})
+            </div>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Key</TableHead>
+                  <TableHead>Change</TableHead>
+                  <TableHead>Previous</TableHead>
+                  <TableHead>Current</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {jsonDiff.modified.map((m) => (
+                  <TableRow key={`m:${m.key}`}>
+                    <TableCell className="mono text-xs">{m.key}</TableCell>
+                    <TableCell className="text-xs text-amber-600">modified</TableCell>
+                    <TableCell className="mono text-xs">{JSON.stringify(m.old)}</TableCell>
+                    <TableCell className="mono text-xs">{JSON.stringify(m.new)}</TableCell>
+                  </TableRow>
+                ))}
+                {jsonDiff.added.map((a) => (
+                  <TableRow key={`a:${a.key}`}>
+                    <TableCell className="mono text-xs">{a.key}</TableCell>
+                    <TableCell className="text-xs text-good">added</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">—</TableCell>
+                    <TableCell className="mono text-xs">{JSON.stringify(a.new)}</TableCell>
+                  </TableRow>
+                ))}
+                {jsonDiff.removed.map((r) => (
+                  <TableRow key={`r:${r.key}`}>
+                    <TableCell className="mono text-xs">{r.key}</TableCell>
+                    <TableCell className="text-xs text-bad">removed</TableCell>
+                    <TableCell className="mono text-xs">{JSON.stringify(r.old)}</TableCell>
+                    <TableCell className="text-xs text-muted-foreground">—</TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
 
-        <div className="max-h-[56vh] overflow-auto rounded-md border bg-muted/30 font-mono text-xs">
-          {added === 0 && removed === 0 ? (
+        <div className="max-h-[48vh] overflow-auto rounded-md border bg-muted/30 font-mono text-xs">
+          {d?.mode === "unavailable" ? (
             <p className="p-4 text-sm text-muted-foreground">
-              {normalized.jsonNormalized ? "Parsed JSON payloads are identical." : "No line differences found."}
+              One or both page snapshots are no longer available to diff.
             </p>
+          ) : d?.mode === "binary" ? (
+            <p className="p-4 text-sm text-muted-foreground">
+              Binary artifacts changed (text line diff not applicable).
+            </p>
+          ) : !d?.hunks.length ? (
+            <p className="p-4 text-sm text-muted-foreground">No line differences found.</p>
           ) : (
             <div className="divide-y divide-border/40">
-              {result.lines.map((line, idx) => (
-                <Fragment key={idx}>
+              {d.hunks.map((line, idx) => {
+                const isAdd = line.startsWith("+") && !line.startsWith("+++");
+                const isRem = line.startsWith("-") && !line.startsWith("---");
+                const isHunk = line.startsWith("@@");
+                return (
                   <div
+                    key={idx}
                     className={
-                      line.kind === "add"
+                      isAdd
                         ? "bg-good-soft px-3 py-0.5 text-good whitespace-pre-wrap"
-                        : line.kind === "remove"
+                        : isRem
                           ? "bg-bad-soft px-3 py-0.5 text-bad whitespace-pre-wrap"
-                          : "px-3 py-0.5 text-muted-foreground whitespace-pre-wrap"
+                          : isHunk
+                            ? "bg-muted px-3 py-0.5 font-semibold text-foreground whitespace-pre-wrap"
+                            : "px-3 py-0.5 text-muted-foreground whitespace-pre-wrap"
                     }
                   >
-                    <span className="mr-2 inline-block w-3 select-none">
-                      {line.kind === "add" ? "+" : line.kind === "remove" ? "-" : " "}
-                    </span>
-                    {line.text || " "}
+                    {line || " "}
                   </div>
-                </Fragment>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>

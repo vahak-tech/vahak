@@ -162,6 +162,17 @@ export function BundleDetail() {
         />
       </Section>
 
+      {m.parameters_schema && (
+        <Section
+          title="Parameters schema"
+          description="Typed inputs rendered automatically when running jobs or schedules with this bundle."
+        >
+          <pre className="overflow-x-auto rounded-md border bg-muted/40 p-3 font-mono text-xs">
+            {JSON.stringify(m.parameters_schema, null, 2)}
+          </pre>
+        </Section>
+      )}
+
       <Section title="Used by">
         {users.length === 0 ? (
           <p className="text-sm text-muted-foreground">No source uses this version.</p>

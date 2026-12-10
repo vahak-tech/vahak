@@ -25,10 +25,12 @@ import {
   SchedulesTable,
 } from "@/components/app/schedules";
 import { BlockPolicyField } from "@/components/app/source-fields";
+import { ParamsForm } from "@/components/app/params-form";
 import { StatusBadge } from "@/components/app/status";
 import { CountBar } from "@/components/app/visuals";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -307,14 +309,26 @@ export function SourceDetail() {
 function ScriptSection({ source, bundles, onSaved }: { source: Source; bundles: Bundle[]; onSaved: () => void }) {
   const linked = bundles.find((b) => b.id === source.instruction?.bundle_id);
   const [bundleId, setBundleId] = useState(source.instruction?.bundle_id ?? "");
-  const [params, setParams] = useState(() => JSON.stringify(source.instruction?.params ?? {}, null, 2));
+  const [paramsObj, setParamsObj] = useState<Record<string, unknown>>(() => source.instruction?.params ?? {});
+  const [targetTagsText, setTargetTagsText] = useState(() => (source.target_tags ?? []).join(", "));
+  const [fanoutMode, setFanoutMode] = useState<"any_one" | "per_tag">(source.fanout_mode ?? "any_one");
   const [problem, setProblem] = useState<string | null>(null);
   const { busy, run } = useAction();
 
   useEffect(() => {
     setBundleId(source.instruction?.bundle_id ?? "");
-    setParams(JSON.stringify(source.instruction?.params ?? {}, null, 2));
-  }, [source.instruction?.bundle_id, source.instruction?.sha256, source.instruction?.params]);
+    setParamsObj(source.instruction?.params ?? {});
+    setTargetTagsText((source.target_tags ?? []).join(", "));
+    setFanoutMode(source.fanout_mode ?? "any_one");
+  }, [
+    source.instruction?.bundle_id,
+    source.instruction?.sha256,
+    source.instruction?.params,
+    source.target_tags,
+    source.fanout_mode,
+  ]);
+
+  const selectedBundle = bundles.find((b) => b.id === bundleId) ?? linked;
 
   const items = useMemo(
     () => Object.fromEntries(bundles.map((b) => [b.id, `${b.name} v${b.version}`])),
@@ -328,16 +342,15 @@ function ScriptSection({ source, bundles, onSaved }: { source: Source; bundles: 
 
   async function save(event?: FormEvent) {
     event?.preventDefault();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(params || "{}");
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
-    } catch {
-      setProblem("Settings must be a JSON object, like {\"pages\": 3}.");
-      return;
-    }
     setProblem(null);
-    const body: Record<string, unknown> = { params: parsed };
+    const body: Record<string, unknown> = {
+      params: paramsObj,
+      target_tags: targetTagsText
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean),
+      fanout_mode: fanoutMode,
+    };
     if (bundleId && bundleId !== source.instruction?.bundle_id) body.bundle_id = bundleId;
     else if (!source.instruction) {
       setProblem("Choose a script first.");
@@ -392,15 +405,41 @@ function ScriptSection({ source, bundles, onSaved }: { source: Source; bundles: 
             )}
           </div>
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="params">Settings for the script (JSON)</Label>
-            <Textarea
-              id="params"
-              value={params}
-              onChange={(e) => setParams(e.target.value)}
-              spellCheck={false}
-              className="min-h-20 font-mono text-xs"
+            <Label>Settings for the script</Label>
+            <ParamsForm
+              schema={selectedBundle?.manifest.parameters_schema}
+              value={paramsObj}
+              onChange={setParamsObj}
             />
             <p className="text-xs text-muted-foreground">The script reads these as ctx.params.</p>
+          </div>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="source-target-tags">Target device tags (optional)</Label>
+              <Input
+                id="source-target-tags"
+                placeholder="us-east, eu-west"
+                value={targetTagsText}
+                onChange={(e) => setTargetTagsText(e.target.value)}
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="source-fanout-mode">Regional routing</Label>
+              <Select
+                items={{ any_one: "Any matching node", per_tag: "Per tag fan-out (matrix)" }}
+                value={fanoutMode}
+                onValueChange={(v) => setFanoutMode((v as "any_one" | "per_tag") || "any_one")}
+              >
+                <SelectTrigger id="source-fanout-mode">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="any_one">Any matching node</SelectItem>
+                  <SelectItem value="per_tag">Per tag fan-out (matrix)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </div>
           {problem && (
             <p role="alert" className="text-sm text-bad">
@@ -746,6 +785,7 @@ function StorageSection({
 
 function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
   const [changeFilter, setChangeFilter] = useState<ChangeFilter>("all");
+  const [groupByUrl, setGroupByUrl] = useState(false);
   const [preview, setPreview] = useState<PagePreviewState | null>(null);
   const [diff, setDiff] = useState<PageDiffState | null>(null);
   const [loadingPageId, setLoadingPageId] = useState<string | null>(null);
@@ -764,6 +804,17 @@ function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
     () => filterPagesByChange(data?.pages ?? [], changeFilter),
     [data?.pages, changeFilter],
   );
+
+  const groupedByUrl = useMemo(() => {
+    const map = new Map<string, PageRecord[]>();
+    for (const p of pages) {
+      const key = p.final_url ?? p.url;
+      const list = map.get(key) ?? [];
+      list.push(p);
+      map.set(key, list);
+    }
+    return [...map.entries()];
+  }, [pages]);
 
   async function viewPage(p: PageRecord) {
     setLoadingPageId(p.id);
@@ -802,7 +853,19 @@ function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
     <Section
       title="Change Log"
       description="Captured URL snapshots across jobs for this source, showing content-hash deltas and diffs against the previous capture."
-      actions={<ChangeFilterBar filter={changeFilter} onChange={setChangeFilter} />}
+      actions={
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant={groupByUrl ? "secondary" : "outline"}
+            onClick={() => setGroupByUrl((g) => !g)}
+          >
+            {groupByUrl ? "Flat timeline" : "Group by URL"}
+          </Button>
+          <ChangeFilterBar filter={changeFilter} onChange={setChangeFilter} />
+        </div>
+      }
     >
       {error && !data ? (
         <ErrorState error={error} retry={reload} />
@@ -812,6 +875,43 @@ function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
         <p className="text-sm text-muted-foreground">
           {changeFilter === "all" ? "No pages captured for this source yet." : "No pages match this filter."}
         </p>
+      ) : groupByUrl ? (
+        <div className="space-y-3">
+          {groupedByUrl.map(([url, versions]) => {
+            const latest = versions[0];
+            return (
+              <div key={url} className="rounded-md border p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="truncate font-medium text-sm" title={url}>
+                      {url}
+                    </div>
+                    <div className="text-xs text-muted-foreground">
+                      {versions.length} {versions.length === 1 ? "capture" : "captures"} · latest{" "}
+                      <Ago value={latest.fetched_at} />
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {latest.required_tag && (
+                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        {latest.required_tag}
+                      </span>
+                    )}
+                    <ChangeBadge page={latest} />
+                    <Button size="xs" variant="ghost" onClick={() => viewPage(latest)}>
+                      <Eye /> View
+                    </Button>
+                    {latest.previous_page_id && (
+                      <Button size="xs" variant="ghost" onClick={() => diffPage(latest)}>
+                        <GitCompareArrows /> Diff
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
       ) : (
         <Table>
           <TableHeader>
@@ -835,6 +935,11 @@ function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
                     <span className="block truncate" title={p.final_url ?? p.url}>
                       {p.final_url && p.final_url !== p.url ? `${p.url} → ${p.final_url}` : p.url}
                     </span>
+                    {p.required_tag && (
+                      <span className="mt-0.5 inline-block rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        {p.required_tag}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell>
                     <ChangeBadge page={p} />
@@ -909,6 +1014,8 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
   const [text, setText] = useState("");
   const [paramsText, setParamsText] = useState("");
   const [exportFmt, setExportFmt] = useState<string>("none");
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [unwrapJson, setUnwrapJson] = useState(false);
   const [storageTargetId, setStorageTargetId] = useState<string>("none");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
@@ -948,7 +1055,13 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
           urls,
           start: now,
           ...(parameters ? { parameters } : {}),
-          ...(exportFmt !== "none" ? { on_complete_export_format: exportFmt } : {}),
+          ...(exportFmt !== "none"
+            ? {
+                on_complete_export_format: exportFmt,
+                on_complete_changed_only: changedOnly,
+                on_complete_unwrap_json: unwrapJson,
+              }
+            : {}),
           ...(storageTargetId !== "none" ? { on_complete_storage_target_id: storageTargetId } : {}),
           ...(webhookUrl.trim() ? { on_complete_webhook_url: webhookUrl.trim() } : {}),
           ...(webhookUrl.trim() && webhookSecret.trim()
@@ -1010,7 +1123,7 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
               Auto-export on finish
             </Label>
             <Select
-              items={{ none: "Off", jsonl: "JSONL archive", zip: "ZIP archive" }}
+              items={{ none: "Off", jsonl: "JSONL archive", zip: "ZIP archive", csv: "CSV spreadsheet" }}
               value={exportFmt}
               onValueChange={(v) => v && setExportFmt(v as string)}
               disabled={!source.instruction}
@@ -1022,8 +1135,21 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
                 <SelectItem value="none">Off</SelectItem>
                 <SelectItem value="jsonl">JSONL archive</SelectItem>
                 <SelectItem value="zip">ZIP archive</SelectItem>
+                <SelectItem value="csv">CSV spreadsheet</SelectItem>
               </SelectContent>
             </Select>
+            {exportFmt !== "none" && (
+              <div className="flex flex-wrap gap-3 pt-1 text-xs">
+                <label className="flex items-center gap-1.5">
+                  <Checkbox checked={changedOnly} onCheckedChange={(v) => setChangedOnly(Boolean(v))} />
+                  <span>Changed only</span>
+                </label>
+                <label className="flex items-center gap-1.5">
+                  <Checkbox checked={unwrapJson} onCheckedChange={(v) => setUnwrapJson(Boolean(v))} />
+                  <span>Unwrap JSON items</span>
+                </label>
+              </div>
+            )}
           </div>
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="on-complete-target" className="text-xs text-muted-foreground">

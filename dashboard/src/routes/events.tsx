@@ -42,7 +42,20 @@ export function detailText(detail: Record<string, unknown>): string {
 export function Events() {
   const [view, setView] = useState<View>("all");
   const [search, setSearch] = useState("");
-  const { data, error, loading, reload } = useQuery("events", () => api<{ events: TrailEvent[] }>("GET", "/trail"), {
+  const [actionFilter, setActionFilter] = useState("");
+  const [sinceFilter, setSinceFilter] = useState("");
+  const [untilFilter, setUntilFilter] = useState("");
+
+  const trailPath = useMemo(() => {
+    const q = new URLSearchParams();
+    if (actionFilter.trim()) q.set("action", actionFilter.trim());
+    if (sinceFilter) q.set("since", new Date(sinceFilter).toISOString());
+    if (untilFilter) q.set("until", new Date(untilFilter).toISOString());
+    const qs = q.toString();
+    return qs ? `/trail?${qs}` : "/trail";
+  }, [actionFilter, sinceFilter, untilFilter]);
+
+  const { data, error, loading, reload } = useQuery(`events:${trailPath}`, () => api<{ events: TrailEvent[] }>("GET", trailPath), {
     on: isType("device", "pairing_request", "job", "source", "bundle", "host"),
     every: 30_000,
   });
@@ -94,13 +107,36 @@ export function Events() {
             <TabsTrigger value="access">Sign-ins {counts.access}</TabsTrigger>
           </TabsList>
         </Tabs>
-        <Input
-          aria-label="Search events"
-          placeholder="Search events"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          className="h-8 w-56"
-        />
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            aria-label="Action filter"
+            placeholder="Action (e.g. job_created)"
+            value={actionFilter}
+            onChange={(e) => setActionFilter(e.target.value)}
+            className="h-8 w-44 text-xs"
+          />
+          <Input
+            aria-label="Since date"
+            type="datetime-local"
+            value={sinceFilter}
+            onChange={(e) => setSinceFilter(e.target.value)}
+            className="h-8 w-44 text-xs"
+          />
+          <Input
+            aria-label="Until date"
+            type="datetime-local"
+            value={untilFilter}
+            onChange={(e) => setUntilFilter(e.target.value)}
+            className="h-8 w-44 text-xs"
+          />
+          <Input
+            aria-label="Search events"
+            placeholder="Search events"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            className="h-8 w-48"
+          />
+        </div>
       </div>
       {error && !data && <ErrorState error={error} retry={reload} />}
       {loading && !data ? (

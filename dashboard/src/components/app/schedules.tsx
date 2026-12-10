@@ -7,6 +7,7 @@ import { mergeUrlLines, SeedImporterDialog } from "@/components/app/seed-importe
 import { StatusBadge } from "@/components/app/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import {
   Dialog,
   DialogContent,
@@ -118,6 +119,8 @@ export function SchedulesTable({
                 <div className="text-xs text-muted-foreground">
                   {plural(s.urls.length, "page")}
                   {s.on_complete_export_format ? ` · auto-${s.on_complete_export_format}` : ""}
+                  {s.on_complete_changed_only ? " (changed)" : ""}
+                  {s.target_tags?.length ? ` · tags: ${s.target_tags.join(",")}` : ""}
                   {s.quiet_window_start && s.quiet_window_end
                     ? ` · quiet ${s.quiet_window_start}-${s.quiet_window_end}`
                     : ""}
@@ -267,6 +270,10 @@ export function ScheduleFormDialog({
   const [urlsText, setUrlsText] = useState("");
   const [paramsText, setParamsText] = useState("{}");
   const [exportFmt, setExportFmt] = useState("none");
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [unwrapJson, setUnwrapJson] = useState(false);
+  const [targetTagsText, setTargetTagsText] = useState("");
+  const [fanoutMode, setFanoutMode] = useState<"any_one" | "per_tag">("any_one");
   const [storageTargetId, setStorageTargetId] = useState("none");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
@@ -304,6 +311,10 @@ export function ScheduleFormDialog({
       setUrlsText(editing.urls.join("\n"));
       setParamsText(JSON.stringify(editing.parameters ?? {}, null, 2));
       setExportFmt(editing.on_complete_export_format ?? "none");
+      setChangedOnly(Boolean(editing.on_complete_changed_only));
+      setUnwrapJson(Boolean(editing.on_complete_unwrap_json));
+      setTargetTagsText((editing.target_tags ?? []).join(", "));
+      setFanoutMode(editing.fanout_mode ?? "any_one");
       setStorageTargetId(editing.on_complete_storage_target_id ?? "none");
       setWebhookUrl(editing.on_complete_webhook_url ?? "");
       setWebhookSecret("");
@@ -328,6 +339,10 @@ export function ScheduleFormDialog({
       setUrlsText("");
       setParamsText("{}");
       setExportFmt("none");
+      setChangedOnly(false);
+      setUnwrapJson(false);
+      setTargetTagsText("");
+      setFanoutMode("any_one");
       setStorageTargetId("none");
       setWebhookUrl("");
       setWebhookSecret("");
@@ -402,6 +417,13 @@ export function ScheduleFormDialog({
       misfire_grace_seconds: misfireGrace.trim() ? Number(misfireGrace) : null,
       max_consecutive_failures: maxFailures.trim() ? Number(maxFailures) : null,
       on_complete_export_format: exportFmt !== "none" ? exportFmt : null,
+      on_complete_changed_only: changedOnly,
+      on_complete_unwrap_json: unwrapJson,
+      target_tags: targetTagsText
+        .split(",")
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean),
+      fanout_mode: fanoutMode,
       on_complete_storage_target_id: storageTargetId !== "none" ? storageTargetId : null,
       on_complete_webhook_url: webhookUrl.trim() || null,
     };
@@ -739,7 +761,7 @@ export function ScheduleFormDialog({
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="sched-export">Auto-export on finish</Label>
               <Select
-                items={{ none: "Off", jsonl: "JSONL", zip: "ZIP" }}
+                items={{ none: "Off", jsonl: "JSONL", zip: "ZIP", csv: "CSV" }}
                 value={exportFmt}
                 onValueChange={(v) => v && setExportFmt(v)}
               >
@@ -750,6 +772,7 @@ export function ScheduleFormDialog({
                   <SelectItem value="none">Off</SelectItem>
                   <SelectItem value="jsonl">JSONL</SelectItem>
                   <SelectItem value="zip">ZIP</SelectItem>
+                  <SelectItem value="csv">CSV</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -773,6 +796,46 @@ export function ScheduleFormDialog({
                 </SelectContent>
               </Select>
             </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="sched-tags">Target device tags (optional)</Label>
+              <Input
+                id="sched-tags"
+                placeholder="us-east, eu-west"
+                value={targetTagsText}
+                onChange={(e) => setTargetTagsText(e.target.value)}
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="sched-fanout">Regional routing</Label>
+              <Select
+                items={{ any_one: "Any matching node", per_tag: "Per tag fan-out" }}
+                value={fanoutMode}
+                onValueChange={(v) => setFanoutMode((v as "any_one" | "per_tag") || "any_one")}
+              >
+                <SelectTrigger id="sched-fanout">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="any_one">Any matching node</SelectItem>
+                  <SelectItem value="per_tag">Per tag fan-out</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+          {exportFmt !== "none" && (
+            <div className="flex flex-wrap gap-4 text-xs">
+              <label className="flex items-center gap-1.5">
+                <Checkbox checked={changedOnly} onCheckedChange={(v) => setChangedOnly(Boolean(v))} />
+                <span>Export changed pages only</span>
+              </label>
+              <label className="flex items-center gap-1.5">
+                <Checkbox checked={unwrapJson} onCheckedChange={(v) => setUnwrapJson(Boolean(v))} />
+                <span>Unwrap JSON items into rows</span>
+              </label>
+            </div>
+          )}
+          <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="sched-webhook">Completion webhook URL (optional)</Label>
               <Input

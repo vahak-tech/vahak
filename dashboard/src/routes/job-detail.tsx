@@ -167,6 +167,23 @@ export function JobDetail() {
                 </Link>
               </span>
             )}
+            {(job.target_tags?.length ?? 0) > 0 && (
+              <span className="ml-2 inline-flex items-center gap-1 text-xs">
+                · tags ({job.fanout_mode ?? "any_one"}):{" "}
+                {job.target_tags!.map((tag) => (
+                  <span key={tag} className="rounded bg-muted px-1.5 py-0.5 font-mono">
+                    {tag}
+                  </span>
+                ))}
+              </span>
+            )}
+            {job.on_complete_export_format && (
+              <span className="ml-2 text-xs">
+                · on complete: {job.on_complete_export_format.toUpperCase()}
+                {job.on_complete_changed_only ? " (changed only)" : ""}
+                {job.on_complete_unwrap_json ? " (unwrapped)" : ""}
+              </span>
+            )}
           </>
         }
         actions={
@@ -328,9 +345,21 @@ function Targets({
   onSplit: (jobId: string) => void;
 }) {
   const [filter, setFilter] = useState<TargetFilter>("all");
+  const [viewMode, setViewMode] = useState<"list" | "matrix">("list");
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [ignoring, setIgnoring] = useState(false);
   const { busy, run } = useAction();
+
+  const hasTaggedTargets = useMemo(() => job.targets.some((t) => Boolean(t.required_tag)), [job.targets]);
+  const matrixData = useMemo(() => {
+    const tags = [...new Set(job.targets.map((t) => t.required_tag || "").filter(Boolean))].sort();
+    const urls = [...new Set(job.targets.map((t) => t.url))];
+    const cell = new Map<string, Target>();
+    for (const t of job.targets) {
+      cell.set(`${t.url}\0${t.required_tag || ""}`, t);
+    }
+    return { tags, urls, cell };
+  }, [job.targets]);
 
   const shown = useMemo(
     () => (filter === "all" ? job.targets : job.targets.filter((t) => t.status === filter)),
@@ -372,11 +401,22 @@ function Targets({
             </Button>
           ))}
         </div>
-        {canAdd && (
-          <WriteButton variant="outline" size="sm" onClick={onAdd}>
-            <Plus /> Add pages
-          </WriteButton>
-        )}
+        <div className="flex items-center gap-2">
+          {hasTaggedTargets && (
+            <Button
+              size="sm"
+              variant={viewMode === "matrix" ? "secondary" : "outline"}
+              onClick={() => setViewMode((m) => (m === "list" ? "matrix" : "list"))}
+            >
+              {viewMode === "matrix" ? "List view" : "Regional matrix"}
+            </Button>
+          )}
+          {canAdd && (
+            <WriteButton variant="outline" size="sm" onClick={onAdd}>
+              <Plus /> Add pages
+            </WriteButton>
+          )}
+        </div>
       </div>
 
       {(failed > 0 || blocked > 0 || picked.size > 0) && job.status !== "aborted" && job.status !== "prepared" && (
@@ -429,7 +469,39 @@ function Targets({
         </div>
       )}
 
-      {shown.length === 0 ? (
+      {viewMode === "matrix" && hasTaggedTargets ? (
+        <div className="overflow-x-auto rounded-md border">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>URL</TableHead>
+                {matrixData.tags.map((tag) => (
+                  <TableHead key={tag} className="font-mono text-xs">
+                    {tag}
+                  </TableHead>
+                ))}
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {matrixData.urls.slice(0, 200).map((url) => (
+                <TableRow key={url}>
+                  <TableCell className="max-w-sm truncate font-mono text-xs" title={url}>
+                    {url}
+                  </TableCell>
+                  {matrixData.tags.map((tag) => {
+                    const cell = matrixData.cell.get(`${url}\0${tag}`);
+                    return (
+                      <TableCell key={tag}>
+                        {cell ? <StatusBadge value={cell.status} /> : <span className="text-muted-foreground">—</span>}
+                      </TableCell>
+                    );
+                  })}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </div>
+      ) : shown.length === 0 ? (
         <p className="text-sm text-muted-foreground">No pages in this view.</p>
       ) : (
         <Table>
@@ -461,9 +533,16 @@ function Targets({
                     <span className="block truncate" title={t.url}>
                       {t.url}
                     </span>
-                    {t.origin === "parsed" && (
-                      <span className="text-xs text-muted-foreground">extracted link</span>
-                    )}
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {t.required_tag && (
+                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                          {t.required_tag}
+                        </span>
+                      )}
+                      {t.origin === "parsed" && (
+                        <span className="text-xs text-muted-foreground">extracted link</span>
+                      )}
+                    </div>
                   </TableCell>
                   <TableCell>
                     <StatusBadge value={t.status} />
@@ -517,6 +596,7 @@ function Targets({
 
 function Attempts({ attempts }: { attempts: Attempt[] }) {
   const [limit, setLimit] = useState(100);
+  const [logAttempt, setLogAttempt] = useState<Attempt | null>(null);
   if (attempts.length === 0) return <p className="text-sm text-muted-foreground">No requests yet.</p>;
   return (
     <>
@@ -529,6 +609,7 @@ function Attempts({ attempts }: { attempts: Attempt[] }) {
             <TableHead>Result</TableHead>
             <TableHead className="text-right">Time</TableHead>
             <TableHead className="text-right">Received</TableHead>
+            <TableHead className="w-20 text-right">Logs</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -564,6 +645,17 @@ function Attempts({ attempts }: { attempts: Attempt[] }) {
               </TableCell>
               <TableCell className="text-right tabular-nums">{duration(attemptMs(a))}</TableCell>
               <TableCell className="text-right tabular-nums">{bytes(a.bytes_in)}</TableCell>
+              <TableCell className="text-right">
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="xs"
+                  disabled={!a.logs?.length}
+                  onClick={() => setLogAttempt(a)}
+                >
+                  {a.logs?.length ? `${a.logs.length} lines` : "—"}
+                </Button>
+              </TableCell>
             </TableRow>
           ))}
         </TableBody>
@@ -573,6 +665,22 @@ function Attempts({ attempts }: { attempts: Attempt[] }) {
           Show more
         </Button>
       )}
+      <Dialog open={logAttempt !== null} onOpenChange={(open) => !open && setLogAttempt(null)}>
+        <DialogContent className="sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle>Script logs</DialogTitle>
+            <DialogDescription className="truncate text-xs">
+              {logAttempt?.url} ({logAttempt?.device_name})
+            </DialogDescription>
+          </DialogHeader>
+          <pre className="max-h-[55vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">
+            {(logAttempt?.logs ?? []).join("\n") || "No logs recorded."}
+          </pre>
+          <DialogFooter>
+            <Button onClick={() => setLogAttempt(null)}>Close</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </>
   );
 }
@@ -593,6 +701,8 @@ function Pages({ jobId }: { jobId: string }) {
   const [purging, setPurging] = useState(false);
   const [purgeIncludeOffloaded, setPurgeIncludeOffloaded] = useState(false);
   const [purgeForce, setPurgeForce] = useState(false);
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [unwrapJson, setUnwrapJson] = useState(false);
 
   const { data, error, loading, reload } = useQuery(
     `pages:${jobId}:${changeFilter}`,
@@ -640,9 +750,15 @@ function Pages({ jobId }: { jobId: string }) {
     }
   }
 
-  async function exportArchive(fmt: "zip" | "jsonl") {
+  async function exportArchive(fmt: "zip" | "jsonl" | "csv") {
     const exp = await run(
-      () => api<ExportRecord>("POST", "/exports", { job_id: jobId, format: fmt }),
+      () =>
+        api<ExportRecord>("POST", "/exports", {
+          job_id: jobId,
+          format: fmt,
+          changed_only: changedOnly,
+          unwrap_json: unwrapJson,
+        }),
       `Built ${fmt.toUpperCase()} export.`,
     );
     if (exp && exp.status === "ready") {
@@ -680,11 +796,22 @@ function Pages({ jobId }: { jobId: string }) {
             >
               <UploadCloud /> Push to storage
             </WriteButton>
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Checkbox checked={changedOnly} onCheckedChange={(v) => setChangedOnly(Boolean(v))} />
+              <span>Changed only</span>
+            </label>
+            <label className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Checkbox checked={unwrapJson} onCheckedChange={(v) => setUnwrapJson(Boolean(v))} />
+              <span>Unwrap JSON</span>
+            </label>
             <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => exportArchive("zip")}>
               <Download /> Export ZIP
             </WriteButton>
             <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => exportArchive("jsonl")}>
               <Download /> Export JSONL
+            </WriteButton>
+            <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => exportArchive("csv")}>
+              <Download /> Export CSV
             </WriteButton>
             <Button variant="outline" size="sm" disabled={pages.length === 0} onClick={() => exportPages(jobId, pages, "csv")}>
               <Download /> Metadata CSV
@@ -722,6 +849,11 @@ function Pages({ jobId }: { jobId: string }) {
                     <span className="block truncate" title={p.final_url ?? p.url}>
                       {p.final_url && p.final_url !== p.url ? `${p.url} → ${p.final_url}` : p.url}
                     </span>
+                    {p.required_tag && (
+                      <span className="mt-0.5 inline-block rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                        {p.required_tag}
+                      </span>
+                    )}
                   </TableCell>
                   <TableCell>
                     {p.http_status != null ? <span className="tabular-nums">HTTP {p.http_status}</span> : "—"}

@@ -6,6 +6,7 @@ import { Ago, WriteButton, useAction } from "@/components/app/helpers";
 import { DeviceMenu, IssuedCodeDialog, NewDeviceDialog } from "@/components/app/pairing";
 import { EmptyState, ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api, type Device, type IssuedCode, type PairingCode, type PairingRequest } from "@/lib/api";
@@ -18,6 +19,7 @@ type Filter = "all" | "online" | "offline" | "revoked";
 export function Devices() {
   const readOnly = useReadOnly();
   const [filter, setFilter] = useState<Filter>("all");
+  const [tagFilter, setTagFilter] = useState("");
   const [adding, setAdding] = useState(false);
   // Held only while the dialog is open: the server never shows a code again.
   const [issued, setIssued] = useState<IssuedCode | null>(null);
@@ -48,6 +50,8 @@ export function Devices() {
     [devices],
   );
   const shown = devices.filter((d) => {
+    const cleanTag = tagFilter.trim().toLowerCase();
+    if (cleanTag && !(d.tags ?? []).some((t) => t.includes(cleanTag))) return false;
     if (filter === "all") return d.status !== "revoked";
     if (filter === "revoked") return d.status === "revoked";
     if (filter === "online") return d.status === "paired" && d.online;
@@ -133,14 +137,23 @@ export function Devices() {
 
       <Section
         actions={
-          <Tabs value={filter} onValueChange={(v) => setFilter(v as Filter)}>
-            <TabsList>
-              <TabsTrigger value="all">All {counts.all}</TabsTrigger>
-              <TabsTrigger value="online">Online {counts.online}</TabsTrigger>
-              <TabsTrigger value="offline">Offline {counts.offline}</TabsTrigger>
-              {counts.revoked > 0 && <TabsTrigger value="revoked">Revoked {counts.revoked}</TabsTrigger>}
-            </TabsList>
-          </Tabs>
+          <div className="flex flex-wrap items-center gap-2">
+            <Input
+              aria-label="Filter by tag"
+              placeholder="Filter tag (e.g. us-east)"
+              value={tagFilter}
+              onChange={(e) => setTagFilter(e.target.value)}
+              className="h-8 w-44 text-xs"
+            />
+            <Tabs value={filter} onValueChange={(v) => setFilter(v as Filter)}>
+              <TabsList>
+                <TabsTrigger value="all">All {counts.all}</TabsTrigger>
+                <TabsTrigger value="online">Online {counts.online}</TabsTrigger>
+                <TabsTrigger value="offline">Offline {counts.offline}</TabsTrigger>
+                {counts.revoked > 0 && <TabsTrigger value="revoked">Revoked {counts.revoked}</TabsTrigger>}
+              </TabsList>
+            </Tabs>
+          </div>
         }
       >
         {loading && !data ? (
@@ -187,6 +200,18 @@ export function Devices() {
                         .filter(Boolean)
                         .join(", ") || "—"}
                     </div>
+                    {(device.tags ?? []).length > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {device.tags.map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground"
+                          >
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell>
                     <DeviceStatus device={device} />

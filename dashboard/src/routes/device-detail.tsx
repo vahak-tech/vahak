@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Link, useParams } from "react-router";
 import { ArrowLeft, Pencil } from "lucide-react";
 import { Ago, Fingerprint, WriteButton, useAction } from "@/components/app/helpers";
@@ -34,6 +34,7 @@ export function DeviceDetail() {
   const { me } = useSession();
   const readOnly = useReadOnly();
   const [renaming, setRenaming] = useState(false);
+  const [tagsText, setTagsText] = useState("");
   const { busy, run } = useAction();
   const { data: device, error, loading, reload } = useQuery(
     `device:${id}`,
@@ -45,6 +46,11 @@ export function DeviceDetail() {
     () => api<{ heartbeats: DeviceHeartbeat[] }>("GET", `/devices/${id}/heartbeats?limit=15`),
     { on: (c) => c.type === "device" && c.id === id, every: 30_000 },
   );
+
+  useEffect(() => {
+    if (device?.tags) setTagsText(device.tags.join(", "));
+    else setTagsText("");
+  }, [device?.tags]);
 
   const back = (
     <Link to="/devices" className="mb-2 inline-flex items-center gap-1 text-sm text-muted-foreground hover:text-foreground">
@@ -174,6 +180,41 @@ export function DeviceDetail() {
         )}
       </Section>
       <RenameDeviceDialog device={device} open={renaming} onOpenChange={setRenaming} onSaved={reload} />
+
+      <Section
+        title="Node tags"
+        description="Routing capability or region labels (e.g. us-east, eu-west) matched against job target_tags."
+      >
+        <form
+          className="flex flex-wrap items-center gap-2"
+          onSubmit={async (e) => {
+            e.preventDefault();
+            const tags = tagsText
+              .split(",")
+              .map((t) => t.trim().toLowerCase())
+              .filter(Boolean);
+            await run(
+              () => api("PATCH", `/devices/${device.id}`, { tags }),
+              "Saved device tags.",
+            );
+            reload();
+          }}
+        >
+          <Input
+            aria-label="Device tags"
+            placeholder="us-east, residential"
+            value={tagsText}
+            onChange={(e) => setTagsText(e.target.value)}
+            disabled={readOnly || busy}
+            className="max-w-sm font-mono text-xs"
+          />
+          {!readOnly && (
+            <WriteButton type="submit" size="sm" disabled={busy}>
+              Save tags
+            </WriteButton>
+          )}
+        </form>
+      </Section>
 
       <Section title="Connection">
         <KeyValues

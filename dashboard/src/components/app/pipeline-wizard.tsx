@@ -99,6 +99,10 @@ export function PipelineWizardDialog({
 
   // Step 4: Sinks & Alerts
   const [exportFmt, setExportFmt] = useState("none");
+  const [changedOnly, setChangedOnly] = useState(false);
+  const [unwrapJson, setUnwrapJson] = useState(false);
+  const [targetTagsText, setTargetTagsText] = useState("");
+  const [fanoutMode, setFanoutMode] = useState<"any_one" | "per_tag">("any_one");
   const [storageTargetId, setStorageTargetId] = useState("none");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [createAlert, setCreateAlert] = useState(false);
@@ -174,6 +178,11 @@ export function PipelineWizardDialog({
         name: name.trim(),
         base_url: baseUrl.trim(),
         block_policy: policy,
+        target_tags: targetTagsText
+          .split(",")
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean),
+        fanout_mode: fanoutMode,
       });
 
       const ms = Number(intervalMs);
@@ -210,6 +219,8 @@ export function PipelineWizardDialog({
           timezone: timezone.trim() || "UTC",
           urls: parsedUrls,
           on_complete_export_format: exportFmt !== "none" ? exportFmt : null,
+          on_complete_changed_only: changedOnly,
+          on_complete_unwrap_json: unwrapJson,
           on_complete_storage_target_id: storageTargetId !== "none" ? storageTargetId : null,
           on_complete_webhook_url: webhookUrl.trim() || null,
         });
@@ -225,7 +236,13 @@ export function PipelineWizardDialog({
           source_id: createdSource.id,
           urls: parsedUrls,
           start: startNow,
-          ...(exportFmt !== "none" ? { on_complete_export_format: exportFmt } : {}),
+          ...(exportFmt !== "none"
+            ? {
+                on_complete_export_format: exportFmt,
+                on_complete_changed_only: changedOnly,
+                on_complete_unwrap_json: unwrapJson,
+              }
+            : {}),
           ...(storageTargetId !== "none" ? { on_complete_storage_target_id: storageTargetId } : {}),
           ...(webhookUrl.trim() ? { on_complete_webhook_url: webhookUrl.trim() } : {}),
         });
@@ -501,8 +518,56 @@ export function PipelineWizardDialog({
                     <SelectItem value="none">Off</SelectItem>
                     <SelectItem value="jsonl">JSONL archive</SelectItem>
                     <SelectItem value="zip">ZIP archive</SelectItem>
+                    <SelectItem value="csv">CSV spreadsheet</SelectItem>
                   </SelectContent>
                 </Select>
+              </div>
+              <div className="flex flex-col gap-2 sm:col-span-2">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="wiz-tags">Target device tags (optional)</Label>
+                    <Input
+                      id="wiz-tags"
+                      placeholder="us-east, eu-west"
+                      value={targetTagsText}
+                      onChange={(e) => setTargetTagsText(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="flex flex-col gap-1.5">
+                    <Label htmlFor="wiz-fanout">Regional routing</Label>
+                    <Select
+                      value={fanoutMode}
+                      onValueChange={(v) => setFanoutMode((v as "any_one" | "per_tag") || "any_one")}
+                    >
+                      <SelectTrigger id="wiz-fanout">
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="any_one">Any matching node</SelectItem>
+                        <SelectItem value="per_tag">Per tag fan-out (matrix)</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </div>
+                {exportFmt !== "none" && (
+                  <div className="flex flex-wrap gap-4 text-xs">
+                    <label className="flex items-center gap-1.5">
+                      <Checkbox
+                        checked={changedOnly}
+                        onCheckedChange={(v) => setChangedOnly(Boolean(v))}
+                      />
+                      <span>Export changed pages only</span>
+                    </label>
+                    <label className="flex items-center gap-1.5">
+                      <Checkbox
+                        checked={unwrapJson}
+                        onCheckedChange={(v) => setUnwrapJson(Boolean(v))}
+                      />
+                      <span>Unwrap JSON item lists into rows</span>
+                    </label>
+                  </div>
+                )}
               </div>
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="wiz-target">Export storage target</Label>

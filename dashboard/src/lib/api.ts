@@ -60,6 +60,7 @@ export type Device = {
   created_at: string;
   owner: Owner;
   capabilities: Record<string, unknown>;
+  tags: string[];
   assigned_job_id: string | null;
   current: { attempt_id: string; job_id: string; url: string } | null;
 };
@@ -95,9 +96,13 @@ export type Job = {
   start_mode: "after_endpoints" | "as_they_arrive";
   parameters?: Record<string, unknown>;
   schedule_id?: string | null;
-  on_complete_export_format?: "zip" | "jsonl" | null;
+  on_complete_export_format?: "zip" | "jsonl" | "csv" | null;
   on_complete_storage_target_id?: string | null;
   on_complete_webhook_url?: string | null;
+  on_complete_changed_only?: boolean;
+  on_complete_unwrap_json?: boolean;
+  target_tags?: string[];
+  fanout_mode?: "any_one" | "per_tag";
   status: string;
   counts: Record<string, number>;
   total_pages: number;
@@ -116,6 +121,7 @@ export type Target = {
   status: string;
   attempts_made: number;
   origin: string | null;
+  required_tag?: string | null;
   updated_at: string;
 };
 
@@ -140,6 +146,7 @@ export type Attempt = {
   navigations_seen: number | null;
   sandbox_exit_code?: number | null;
   sandbox_killed_by_limit?: string | null;
+  logs?: string[];
 };
 
 export type DeviceHeartbeat = {
@@ -182,9 +189,35 @@ export type PageRecord = {
   previous_page_id?: string | null;
   previous_hash?: string | null;
   changed?: boolean | null;
+  required_tag?: string | null;
   size_bytes: number | null;
   locations?: ("device" | "s3" | "server")[];
   copies?: PageCopy[];
+};
+
+export type PageDiffResponse = {
+  page_id: string;
+  url: string;
+  required_tag: string | null;
+  changed: boolean | null;
+  content_hash: string | null;
+  previous_hash: string | null;
+  previous_page_id: string | null;
+  has_previous: boolean;
+  mode: "none" | "unavailable" | "binary" | "text" | "json";
+  artifacts?: string[];
+  previous_artifacts?: string[];
+  added_lines?: number;
+  removed_lines?: number;
+  hunks: string[];
+  truncated?: boolean;
+  delta_summary?: string | null;
+  json_diff: {
+    added: { key: string; new: unknown }[];
+    removed: { key: string; old: unknown }[];
+    modified: { key: string; old: unknown; new: unknown }[];
+    total_changes: number;
+  } | null;
 };
 
 export type JobSchedule = {
@@ -217,9 +250,13 @@ export type JobSchedule = {
   last_status: string | null;
   last_error: string | null;
   paused_reason: string | null;
-  on_complete_export_format: "zip" | "jsonl" | null;
+  on_complete_export_format: "zip" | "jsonl" | "csv" | null;
   on_complete_storage_target_id: string | null;
   on_complete_webhook_url: string | null;
+  on_complete_changed_only?: boolean;
+  on_complete_unwrap_json?: boolean;
+  target_tags?: string[];
+  fanout_mode?: "any_one" | "per_tag";
   has_webhook_secret: boolean;
   next_slot_at: string | null;
   next_run_at: string;
@@ -309,12 +346,14 @@ export type ExportRecord = {
   job_id: string | null;
   source_id: string | null;
   storage_target_id: string | null;
-  format: "zip" | "jsonl";
+  format: "zip" | "jsonl" | "csv";
   status: "pending" | "ready" | "failed";
   object_key: string | null;
   stored_locally: boolean;
   total_pages: number;
   size_bytes: number | null;
+  changed_only?: boolean;
+  unwrap_json?: boolean;
   error: string | null;
   completed_at: string | null;
   expires_at: string | null;
@@ -357,6 +396,8 @@ export type Source = {
   storage_target_id: string | null;
   storage_mode: "reactive" | "periodic" | "one_time" | null;
   storage_interval: number | null;
+  target_tags?: string[];
+  fanout_mode?: "any_one" | "per_tag";
   total_runs: number;
   last_run_at: string | null;
   last_run_status: string | null;
@@ -378,6 +419,7 @@ export type Bundle = {
     packages?: string[];
     allowed_hosts: string[];
     needs_browser?: boolean;
+    parameters_schema?: Record<string, unknown> | null;
     limits: {
       memory_mb: number;
       cpus: number;

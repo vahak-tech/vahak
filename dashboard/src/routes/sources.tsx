@@ -17,6 +17,7 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, errorText, fieldProblems, type Bundle, type Source } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
@@ -106,6 +107,15 @@ export function Sources() {
                       {source.name}
                     </Link>
                     <div className="truncate text-xs text-muted-foreground">{hostOf(source.base_url)}</div>
+                    {(source.target_tags?.length ?? 0) > 0 && (
+                      <div className="mt-1 flex flex-wrap gap-1">
+                        {source.target_tags!.map((tag) => (
+                          <span key={tag} className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">
+                            {tag}
+                          </span>
+                        ))}
+                      </div>
+                    )}
                   </TableCell>
                   <TableCell>
                     {bundleName(source) ? (
@@ -156,6 +166,8 @@ function NewSourceDialog({ open, onOpenChange }: { open: boolean; onOpenChange: 
   const [busy, setBusy] = useState(false);
   const [problems, setProblems] = useState<string[]>([]);
   const [policy, setPolicy] = useState("auto");
+  const [targetTagsText, setTargetTagsText] = useState("");
+  const [fanoutMode, setFanoutMode] = useState<"any_one" | "per_tag">("any_one");
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -167,6 +179,11 @@ function NewSourceDialog({ open, onOpenChange }: { open: boolean; onOpenChange: 
         name: String(form.get("name")).trim(),
         base_url: String(form.get("base_url")).trim(),
         block_policy: policy,
+        target_tags: targetTagsText
+          .split(",")
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean),
+        fanout_mode: fanoutMode,
       });
       toast.done(`Added ${created.name}.`);
       onOpenChange(false);
@@ -195,6 +212,34 @@ function NewSourceDialog({ open, onOpenChange }: { open: boolean; onOpenChange: 
             <Input id="source-url" name="base_url" placeholder="https://quotes.toscrape.com" required />
           </div>
           <BlockPolicyField value={policy} onChange={setPolicy} />
+          <div className="grid gap-3 sm:grid-cols-2">
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="source-tags">Node tags (optional)</Label>
+              <Input
+                id="source-tags"
+                placeholder="us-east, eu-west"
+                value={targetTagsText}
+                onChange={(e) => setTargetTagsText(e.target.value)}
+                className="font-mono text-xs"
+              />
+            </div>
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="source-fanout">Regional routing</Label>
+              <Select
+                items={{ any_one: "Any matching node", per_tag: "Per tag fan-out" }}
+                value={fanoutMode}
+                onValueChange={(v) => setFanoutMode((v as "any_one" | "per_tag") || "any_one")}
+              >
+                <SelectTrigger id="source-fanout">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="any_one">Any matching node</SelectItem>
+                  <SelectItem value="per_tag">Per tag fan-out</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
           {problems.map((p) => (
             <p key={p} role="alert" className="text-sm text-bad">
               {p}
