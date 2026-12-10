@@ -65,7 +65,12 @@ def upgrade() -> None:
         )
 
     op.execute("UPDATE job_schedules SET next_slot_at = next_run_at WHERE next_slot_at IS NULL")
-    op.execute("UPDATE job_schedules SET overlap_policy = 'allow' WHERE allow_concurrent = 1")
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute(
+            "UPDATE job_schedules SET overlap_policy = 'allow' WHERE allow_concurrent IS TRUE"
+        )
+    else:
+        op.execute("UPDATE job_schedules SET overlap_policy = 'allow' WHERE allow_concurrent = 1")
 
     op.create_table(
         "schedule_runs",

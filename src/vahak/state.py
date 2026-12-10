@@ -32,6 +32,6 @@ class AppState:
     def open(cls, config: Config) -> "AppState":
         return cls(
             config=config,
-            db=Database(config.database_url),
+            db=Database.from_config(config),
             keys=Keys(load_master_key(config.secret_key_path)),
         )

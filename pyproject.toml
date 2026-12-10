@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "vahak"
-version = "0.1.2"
+version = "0.2.0"
 description = "Vahak: lightweight fleet control for web data pipelines"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -47,6 +47,9 @@ Issues = "https://github.com/vahak-tech/vahak/issues"
 
 [project.optional-dependencies]
 local-worker = ["vahan>=0.1,<0.2"]
+postgres = ["psycopg[binary]>=3.1.18", "asyncpg>=0.29.0"]
+turso = ["sqlalchemy-libsql>=0.2.0"]
+remote-sqlite = ["sqlalchemy-libsql>=0.2.0"]
 
 [dependency-groups]
 dev = [

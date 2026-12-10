@@ -4,6 +4,20 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-10
+
+Dual-dialect database support for **PostgreSQL** and **remote SQLite (Turso / libSQL / rqlite)** alongside zero-config local SQLite (`vahak-protocol` `2.0`, 100% Community `$0`).
+
+### Added
+- **Configurable Database Backends (`vahak.config`, `vahak.db`):**
+  - Default remains zero-config local SQLite (`sqlite+aiosqlite:///{VAHAK_DATA_DIR}/vahak.db` with WAL, `foreign_keys=ON`, and `BEGIN IMMEDIATE`).
+  - **PostgreSQL:** `VAHAK_DATABASE_URL` accepting `postgresql://`, `postgres://`, `postgresql+psycopg://`, or `postgresql+asyncpg://`, plus `VAHAK_DATABASE_POOL_SIZE`, `VAHAK_DATABASE_MAX_OVERFLOW`, and `VAHAK_DATABASE_SSL_MODE`. Optional extra: `pip install "vahak[postgres]"`.
+  - **Remote SQLite (Turso / libSQL / rqlite):** `VAHAK_DATABASE_URL` accepting `libsql://`, `sqlite+libsql://`, `sqlite+aiolibsql://`, `rqlite://`, or remote host SQLite URLs alongside optional `VAHAK_DATABASE_AUTH_TOKEN`, backed by async drivers or the built-in thread-dispatched sync-dialect adapter. Optional extra: `pip install "vahak[turso]"` / `pip install "vahak[remote-sqlite]"`.
+- **Dual-Dialect Migrations & Concurrency (`vahak.migrate`, `migrations/`, `rate_limits`, `schedules`):**
+  - Updated `vahak.migrate.upgrade()` and `migrations/env.py` to support offline `--sql`, sync drivers (`sqlite`, `psycopg`, `libsql`), and async-only drivers (`asyncpg`), while scoping `chmod(0o600)` and `batch` table rebuilds cleanly to local SQLite.
+  - Added `postgresql_where` clauses matching `sqlite_where` on partial unique indexes in `0003_work.py` and `models/work.py`, and dialect-safe boolean checks in `0011_commercial_full_scheduling.py`.
+  - Hardened `rate_limits._entry_for_write()` with dialect-aware `INSERT ... ON CONFLICT DO NOTHING` + row locks (`FOR UPDATE`), and added `FOR UPDATE SKIP LOCKED` on `JobSchedule` due scans.
+
 ## [0.1.2] - 2026-12-10
 
 Onboarding, seed discovery, starter templates, MCP setup guidance, and discovery-job sink inheritance (`vahak-protocol` `2.0`, zero schema migrations).

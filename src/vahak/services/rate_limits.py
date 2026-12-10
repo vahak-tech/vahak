@@ -9,6 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.models import Attempt, JobTarget, RateLimitState, SourceRateLimit
@@ -151,11 +153,33 @@ async def entry(session: AsyncSession, scope: str, name: str, egress: str) -> Ra
 async def _entry_for_write(
     session: AsyncSession, scope: str, name: str, egress: str
 ) -> RateLimitState:
-    row = await entry(session, scope, name, egress)
+    stmt_select = (
+        select(RateLimitState)
+        .where(
+            RateLimitState.scope == scope,
+            RateLimitState.name == name,
+            RateLimitState.egress_ip == egress,
+        )
+        .with_for_update()
+    )
+    row = await session.scalar(stmt_select)
     if row is None:
-        row = RateLimitState(scope=scope, name=name, egress_ip=egress, in_flight=0)
-        session.add(row)
-        await session.flush()
+        dialect = session.get_bind().dialect.name
+        insert_fn = pg_insert if dialect == "postgresql" else sqlite_insert
+        await session.execute(
+            insert_fn(RateLimitState)
+            .values(
+                scope=scope,
+                name=name,
+                egress_ip=egress,
+                in_flight=0,
+                refusal_count=0,
+                crawl_delay_ms=0,
+            )
+            .on_conflict_do_nothing(index_elements=["scope", "name", "egress_ip"])
+        )
+        row = await session.scalar(stmt_select)
+        assert row is not None
     return row
 
 
