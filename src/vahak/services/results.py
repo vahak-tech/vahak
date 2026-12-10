@@ -19,6 +19,7 @@ from vahak_protocol.jobs import (
     ERROR_EXTRA_NAVIGATION,
     ERROR_ROBOTS_UNAVAILABLE,
     ERROR_SANDBOX_UNSAFE,
+    MAX_LOG_LINES,
     PREFLIGHT_ERRORS,
     AttemptResultRequest,
     AttemptResultResponse,
@@ -79,7 +80,12 @@ async def _robots_tries(session: AsyncSession, org_id: UUID, target_id: UUID) ->
 
 
 async def _store_page(
-    session: AsyncSession, attempt: Attempt, job: Job, record: PageRecord
+    session: AsyncSession,
+    attempt: Attempt,
+    job: Job,
+    record: PageRecord,
+    *,
+    required_tag: str = "",
 ) -> tuple[UUID, dict | None]:
     existing = await session.scalar(
         owned(Page, attempt.org_id).where(
@@ -90,6 +96,7 @@ async def _store_page(
     if existing:
         return existing.id, None
 
+    req_tag = required_tag or ""
     prev: Page | None = None
     prev_id: UUID | None = None
     prev_hash: str | None = None
@@ -103,6 +110,7 @@ async def _store_page(
                 Job.org_id == attempt.org_id,
                 Job.source_id == job.source_id,
                 Page.url == record.url,
+                Page.required_tag == req_tag,
                 Page.error.is_(None),
                 Page.content_hash.is_not(None),
             )
@@ -132,6 +140,7 @@ async def _store_page(
         previous_page_id=prev_id,
         previous_hash=prev_hash,
         changed=changed,
+        required_tag=req_tag,
     )
     session.add(page)
     await session.flush()
@@ -155,6 +164,7 @@ async def _store_page(
             "source_id": str(job.source_id),
             "url": page.url,
             "final_url": page.final_url,
+            "required_tag": req_tag or None,
             "content_hash": page.content_hash,
             "previous_hash": prev_hash,
             "previous_page_id": str(prev_id) if prev_id else None,
@@ -234,7 +244,10 @@ async def apply(
         lost_job = await get_owned(session, Job, device.org_id, attempt.job_id)
         changed_page = None
         if body.page:
-            page_id, changed_page = await _store_page(session, attempt, lost_job, body.page)
+            lost_target = await get_owned(session, JobTarget, device.org_id, attempt.target_id)
+            page_id, changed_page = await _store_page(
+                session, attempt, lost_job, body.page, required_tag=lost_target.required_tag
+            )
         else:
             page_id = await _page_of(session, device.org_id, attempt.id)
         return Outcome(
@@ -274,6 +287,7 @@ async def apply(
     attempt.kind = body.kind.value if body.kind else None
     attempt.bytes_in, attempt.bytes_out = body.bytes_in, body.bytes_out
     attempt.navigations_seen = body.navigations_seen
+    attempt.logs = list(body.logs[:MAX_LOG_LINES])
     if body.sandbox is not None:
         attempt.sandbox_exit_code = body.sandbox.exit_code
         attempt.sandbox_killed_by_limit = body.sandbox.killed_by_limit
@@ -320,7 +334,9 @@ async def apply(
     page_id = None
     changed_page = None
     if body.page and not voided:
-        page_id, changed_page = await _store_page(session, attempt, job, body.page)
+        page_id, changed_page = await _store_page(
+            session, attempt, job, body.page, required_tag=target.required_tag
+        )
     await session.flush()
     await rate_limits.refresh_in_flight(session, egress, now)
 

@@ -35,6 +35,7 @@ class Source(Base):
         tenant_fk("storage_target_id", "storage_targets"),
         one_of("block_policy", BlockPolicy),
         one_of("storage_mode", ("reactive", "periodic", "one_time")),
+        one_of("fanout_mode", ("any_one", "per_tag")),
         Index(None, "org_id", "archived_at"),
     )
 
@@ -53,6 +54,8 @@ class Source(Base):
     total_runs: Mapped[int] = mapped_column(default=0)
     last_run_at: Mapped[datetime | None]
     last_run_status: Mapped[str | None]
+    target_tags: Mapped[Any] = mapped_column(JSON, default=list)
+    fanout_mode: Mapped[str] = mapped_column(String(24), default="any_one")
     created_at: Mapped[datetime] = created_at()
     archived_at: Mapped[datetime | None]
 
@@ -110,7 +113,8 @@ class Job(Base):
         tenant_fk("on_complete_storage_target_id", "storage_targets"),
         one_of("status", JobStatus),
         one_of("start_mode", StartMode),
-        one_of("on_complete_export_format", ("zip", "jsonl")),
+        one_of("on_complete_export_format", ("zip", "jsonl", "csv")),
+        one_of("fanout_mode", ("any_one", "per_tag")),
         # In v1 a job feeds at most one follow-up job.
         Index(
             "uq_jobs_parent_job_id",
@@ -145,6 +149,10 @@ class Job(Base):
     on_complete_storage_target_id: Mapped[UUID | None]
     on_complete_webhook_url: Mapped[str | None] = mapped_column(String(2048))
     on_complete_webhook_secret_ciphertext: Mapped[str | None]
+    on_complete_changed_only: Mapped[bool] = mapped_column(default=False)
+    on_complete_unwrap_json: Mapped[bool] = mapped_column(default=False)
+    target_tags: Mapped[Any] = mapped_column(JSON, default=list)
+    fanout_mode: Mapped[str] = mapped_column(String(24), default="any_one")
     completion_sink_pending: Mapped[bool] = mapped_column(default=False)
     created_at: Mapped[datetime] = created_at()
 
@@ -155,7 +163,7 @@ class JobTarget(Base):
         tenant_key(),
         tenant_fk("job_id", "jobs"),
         tenant_fk("parsed_from_attempt_id", "attempts", use_alter=True),
-        UniqueConstraint("job_id", "url"),
+        UniqueConstraint("job_id", "url", "required_tag"),
         one_of("status", TargetStatus),
         one_of("origin", ("manual", "parsed")),
         Index(None, "org_id", "job_id", "status", "created_at"),
@@ -168,6 +176,7 @@ class JobTarget(Base):
     status: Mapped[str] = mapped_column(default=TargetStatus.pending.value)
     attempts_made: Mapped[int] = mapped_column(default=0)
     origin: Mapped[str] = mapped_column(default="manual")
+    required_tag: Mapped[str] = mapped_column(String(64), default="")
     parsed_from_attempt_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = created_at()
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
@@ -226,6 +235,7 @@ class Attempt(Base):
     navigations_seen: Mapped[int | None]
     sandbox_exit_code: Mapped[int | None]
     sandbox_killed_by_limit: Mapped[str | None] = mapped_column(String(32))
+    logs: Mapped[Any] = mapped_column(JSON, default=list)
 
 
 class RateLimitState(Base):
@@ -255,7 +265,8 @@ class JobSchedule(Base):
         tenant_fk("on_complete_storage_target_id", "storage_targets"),
         tenant_fk("created_by_user_id", "users"),
         one_of("kind", ("interval", "cron")),
-        one_of("on_complete_export_format", ("zip", "jsonl")),
+        one_of("on_complete_export_format", ("zip", "jsonl", "csv")),
+        one_of("fanout_mode", ("any_one", "per_tag")),
         one_of("quiet_window_policy", ("skip", "defer")),
         one_of("overlap_policy", ("skip", "allow", "queue", "cancel_previous")),
         one_of("misfire_policy", ("skip", "run_once", "catchup")),
@@ -296,6 +307,10 @@ class JobSchedule(Base):
     on_complete_storage_target_id: Mapped[UUID | None]
     on_complete_webhook_url: Mapped[str | None] = mapped_column(String(2048))
     on_complete_webhook_secret_ciphertext: Mapped[str | None]
+    on_complete_changed_only: Mapped[bool] = mapped_column(default=False)
+    on_complete_unwrap_json: Mapped[bool] = mapped_column(default=False)
+    target_tags: Mapped[Any] = mapped_column(JSON, default=list)
+    fanout_mode: Mapped[str] = mapped_column(String(24), default="any_one")
     next_slot_at: Mapped[datetime | None]
     next_run_at: Mapped[datetime]
     last_run_at: Mapped[datetime | None]

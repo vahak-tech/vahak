@@ -61,7 +61,10 @@ def _format_summary(event_type: str, data: dict[str, Any]) -> str:
     if event_type == "content_changed":
         prev = str(data.get("previous_hash", ""))[:16]
         curr = str(data.get("content_hash", ""))[:16]
-        return f"[Vahak] Content changed on {data.get('url', 'page')} ({prev} -> {curr})"
+        tag = f" [{data['required_tag']}]" if data.get("required_tag") else ""
+        delta = f" — {data['delta_summary']}" if data.get("delta_summary") else ""
+        url = data.get("url", "page")
+        return f"[Vahak] Content changed on {url}{tag} ({prev} -> {curr}){delta}"
     if event_type == "job_completed":
         return (
             f"[Vahak] Job {str(data.get('job_id', ''))[:8]} completed "

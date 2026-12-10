@@ -50,6 +50,7 @@ class Device(Base):
     assigned_job_id: Mapped[UUID | None]
     sandbox_status: Mapped[str | None]
     pinned_key_fingerprint: Mapped[str | None]
+    tags: Mapped[Any] = mapped_column(JSON, default=list)
     paired_at: Mapped[datetime | None]
     revoked_at: Mapped[datetime | None]
     offline_alerted_at: Mapped[datetime | None]

@@ -194,7 +194,7 @@ async def test_unknown_tokens_and_old_protocols_are_refused(app, make_vahan):
         async with client_for(app) as bare:
             response = await bare.post("/v1/attempts/next", json={}, headers=headers)
         assert response.status_code == 426, version
-        assert response.json()["error"]["details"] == {"min": "2.0", "max": "2.0"}
+        assert response.json()["error"]["details"] == {"min": "2.0", "max": "2.1"}
 
 
 async def test_codes_and_tokens_never_reach_the_logs_or_the_trail(app, state, admin, caplog):

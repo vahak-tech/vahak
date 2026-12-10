@@ -8,7 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vahak.api.errors import ApiError, not_found
 from vahak.ids import utcnow
 from vahak.models import Attempt, Job, JobTarget, Source
-from vahak.services import commands, trail
+from vahak.services import commands, tags, trail
 from vahak.services.access import get_owned, owned
 from vahak.services.urls import check_url
 from vahak_protocol.common import JobStatus, StartMode
@@ -177,10 +177,27 @@ async def create(
     on_complete_storage_target_id: UUID | None = None,
     on_complete_webhook_url: str | None = None,
     on_complete_webhook_secret_ciphertext: str | None = None,
+    on_complete_changed_only: bool = False,
+    on_complete_unwrap_json: bool = False,
+    target_tags: list[str] | None = None,
+    fanout_mode: str | None = None,
 ) -> Job:
     source = await get_owned(session, Source, org_id, source_id)
     if source.archived_at:
         raise ApiError(ErrorCode.conflict, "The source is archived.")
+    try:
+        resolved_tags = (
+            list(source.target_tags or [])
+            if target_tags is None
+            else tags.normalize_tags(target_tags)
+        )
+        resolved_fanout = (
+            source.fanout_mode or "any_one"
+            if fanout_mode is None
+            else tags.normalize_fanout_mode(fanout_mode)
+        )
+    except ValueError as exc:
+        raise ApiError(ErrorCode.invalid_request, str(exc)) from None
     parent_job: Job | None = None
     if parent_job_id is not None:
         parent = await get_owned(session, Job, org_id, parent_job_id)
@@ -257,6 +274,10 @@ async def create(
         on_complete_storage_target_id=on_complete_storage_target_id,
         on_complete_webhook_url=on_complete_webhook_url,
         on_complete_webhook_secret_ciphertext=on_complete_webhook_secret_ciphertext,
+        on_complete_changed_only=on_complete_changed_only,
+        on_complete_unwrap_json=on_complete_unwrap_json,
+        target_tags=resolved_tags,
+        fanout_mode=resolved_fanout,
     )
     session.add(job)
     await session.flush()
@@ -336,31 +357,41 @@ async def add_extracted_targets(
             on_complete_storage_target_id=target_id,
             on_complete_webhook_url=wh_url,
             on_complete_webhook_secret_ciphertext=wh_secret,
+            on_complete_changed_only=parent.on_complete_changed_only,
+            on_complete_unwrap_json=parent.on_complete_unwrap_json,
+            target_tags=list(parent.target_tags or []),
+            fanout_mode=parent.fanout_mode or "any_one",
         )
         session.add(follow_up)
         await session.flush()
     elif follow_up.status == JobStatus.aborted.value:
         return None
     existing = set(
-        await session.scalars(
-            select(JobTarget.url).where(
+        await session.execute(
+            select(JobTarget.url, JobTarget.required_tag).where(
                 JobTarget.org_id == follow_up.org_id, JobTarget.job_id == follow_up.id
             )
         )
     )
-    fresh = [u for u in candidates if u not in existing]
-    if not fresh:
-        return None
-    for url in fresh:
-        session.add(
-            JobTarget(
-                org_id=follow_up.org_id,
-                job_id=follow_up.id,
-                url=url,
-                origin="parsed",
-                parsed_from_attempt_id=attempt_id,
+    slot_tags = _slot_tags(follow_up)
+    added = False
+    for url in candidates:
+        for req_tag in slot_tags:
+            if (url, req_tag) in existing:
+                continue
+            session.add(
+                JobTarget(
+                    org_id=follow_up.org_id,
+                    job_id=follow_up.id,
+                    url=url,
+                    required_tag=req_tag,
+                    origin="parsed",
+                    parsed_from_attempt_id=attempt_id,
+                )
             )
-        )
+            added = True
+    if not added:
+        return None
     await evaluate(session, follow_up)
     if (
         follow_up.status == JobStatus.prepared.value
@@ -373,20 +404,34 @@ async def add_extracted_targets(
     return follow_up, nudge
 
 
+def _slot_tags(job: Job) -> list[str]:
+    if (job.fanout_mode or "any_one") == "per_tag" and job.target_tags:
+        return list(job.target_tags)
+    return [""]
+
+
 async def add_targets(session: AsyncSession, job: Job, urls: list[str]) -> int:
     if job.status == JobStatus.aborted.value:
         raise _conflict("An aborted job takes no new endpoints.", job)
     existing = set(
-        await session.scalars(
-            select(JobTarget.url).where(JobTarget.org_id == job.org_id, JobTarget.job_id == job.id)
+        await session.execute(
+            select(JobTarget.url, JobTarget.required_tag).where(
+                JobTarget.org_id == job.org_id, JobTarget.job_id == job.id
+            )
         )
     )
-    fresh = [u for u in clean_urls(urls) if u not in existing]
-    for url in fresh:
-        session.add(JobTarget(org_id=job.org_id, job_id=job.id, url=url))
-    if fresh:
+    slot_tags = _slot_tags(job)
+    added = 0
+    for url in clean_urls(urls):
+        for req_tag in slot_tags:
+            if (url, req_tag) in existing:
+                continue
+            session.add(JobTarget(org_id=job.org_id, job_id=job.id, url=url, required_tag=req_tag))
+            existing.add((url, req_tag))
+            added += 1
+    if added:
         await evaluate(session, job)
-    return len(fresh)
+    return added
 
 
 async def remove_target(session: AsyncSession, job: Job, target_id: UUID) -> None:

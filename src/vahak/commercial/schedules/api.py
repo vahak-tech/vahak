@@ -52,10 +52,14 @@ class NewSchedule(_Strict):
     misfire_grace_seconds: int | None = Field(default=None, ge=1, le=86_400 * 30)
     max_consecutive_failures: int | None = Field(default=None, ge=1, le=100)
     enabled: bool = True
-    on_complete_export_format: Literal["zip", "jsonl"] | None = None
+    on_complete_export_format: Literal["zip", "jsonl", "csv"] | None = None
     on_complete_storage_target_id: UUID | None = None
     on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
     on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+    on_complete_changed_only: bool = False
+    on_complete_unwrap_json: bool = False
+    target_tags: list[str] | None = Field(default=None, max_length=20)
+    fanout_mode: Literal["any_one", "per_tag"] | None = None
 
 
 class ScheduleChange(_Strict):
@@ -79,10 +83,14 @@ class ScheduleChange(_Strict):
     misfire_policy: Literal["skip", "run_once", "catchup"] | None = None
     misfire_grace_seconds: int | None = Field(default=None, ge=1, le=86_400 * 30)
     max_consecutive_failures: int | None = Field(default=None, ge=1, le=100)
-    on_complete_export_format: Literal["zip", "jsonl"] | None = None
+    on_complete_export_format: Literal["zip", "jsonl", "csv"] | None = None
     on_complete_storage_target_id: UUID | None = None
     on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
     on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+    on_complete_changed_only: bool | None = None
+    on_complete_unwrap_json: bool | None = None
+    target_tags: list[str] | None = Field(default=None, max_length=20)
+    fanout_mode: Literal["any_one", "per_tag"] | None = None
 
 
 class SchedulePreviewInput(_Strict):
@@ -170,6 +178,10 @@ async def create_schedule(body: NewSchedule, request: Request, who: Admin = Who)
             on_complete_storage_target_id=body.on_complete_storage_target_id,
             on_complete_webhook_url=body.on_complete_webhook_url,
             on_complete_webhook_secret=body.on_complete_webhook_secret,
+            on_complete_changed_only=body.on_complete_changed_only,
+            on_complete_unwrap_json=body.on_complete_unwrap_json,
+            target_tags=body.target_tags,
+            fanout_mode=body.fanout_mode,
         )
         src = await get_owned(session, Source, who.org_id, row.source_id)
         trail.record(
@@ -231,6 +243,10 @@ async def patch_schedule(
             on_complete_storage_target_id=body.on_complete_storage_target_id,
             on_complete_webhook_url=body.on_complete_webhook_url,
             on_complete_webhook_secret=body.on_complete_webhook_secret,
+            on_complete_changed_only=body.on_complete_changed_only,
+            on_complete_unwrap_json=body.on_complete_unwrap_json,
+            target_tags=body.target_tags,
+            fanout_mode=body.fanout_mode,
             fields_set=body.model_fields_set,
         )
         src = await get_owned(session, Source, who.org_id, row.source_id)

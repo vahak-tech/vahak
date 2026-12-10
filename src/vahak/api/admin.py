@@ -44,6 +44,7 @@ from vahak.models import (
 from vahak.services import (
     bundles,
     commands,
+    diff,
     exports,
     jobs,
     pairing,
@@ -54,6 +55,7 @@ from vahak.services import (
     sinks,
     source_state,
     storage,
+    tags,
     trail,
 )
 from vahak.services.access import get_owned, owned
@@ -96,6 +98,8 @@ class NewSource(Strict):
     storage_target_id: UUID | None = None
     storage_mode: StorageMode | None = None
     storage_interval: int | None = Field(default=None, ge=30, le=86_400)
+    target_tags: list[str] = Field(default_factory=list, max_length=20)
+    fanout_mode: Literal["any_one", "per_tag"] = "any_one"
 
     _url = field_validator("base_url")(_checked_url)
 
@@ -110,6 +114,8 @@ class SourceChange(Strict):
     storage_target_id: UUID | None = None
     storage_mode: StorageMode | None = None
     storage_interval: int | None = Field(default=None, ge=30, le=86_400)
+    target_tags: list[str] | None = Field(default=None, max_length=20)
+    fanout_mode: Literal["any_one", "per_tag"] | None = None
 
     @field_validator("base_url")
     @classmethod
@@ -144,8 +150,10 @@ class PushPagesInput(Strict):
 class NewExport(Strict):
     job_id: UUID | None = None
     source_id: UUID | None = None
-    format: Literal["zip", "jsonl"] = "zip"
+    format: Literal["zip", "jsonl", "csv"] = "zip"
     storage_target_id: UUID | None = None
+    changed_only: bool = False
+    unwrap_json: bool = False
 
 
 class NewPurge(Strict):
@@ -169,10 +177,14 @@ class NewJob(Strict):
     parent_job_id: UUID | None = None
     start_mode: StartMode = StartMode.after_endpoints
     parameters: dict | None = None
-    on_complete_export_format: Literal["zip", "jsonl"] | None = None
+    on_complete_export_format: Literal["zip", "jsonl", "csv"] | None = None
     on_complete_storage_target_id: UUID | None = None
     on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
     on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+    on_complete_changed_only: bool = False
+    on_complete_unwrap_json: bool = False
+    target_tags: list[str] | None = Field(default=None, max_length=20)
+    fanout_mode: Literal["any_one", "per_tag"] | None = None
 
 
 class SeedDiscoverRequest(Strict):
@@ -212,6 +224,7 @@ class JobChange(Strict):
 class DeviceChange(Strict):
     name: str | None = Field(default=None, min_length=1, max_length=100)
     assigned_job_id: UUID | None = None
+    tags: list[str] | None = Field(default=None, max_length=20)
 
 
 class RotatePilotKeyInput(Strict):
@@ -420,6 +433,14 @@ async def patch_device(device_id: UUID, body: DeviceChange, request: Request, wh
                     row.assigned_job_id = job_row.id
                     changed = True
                 nudge = job_row.status in ("queued", "running")
+        if "tags" in body.model_fields_set:
+            try:
+                normalized = tags.normalize_tags(body.tags)
+            except ValueError as exc:
+                raise ApiError("invalid_request", str(exc), status=400) from None
+            if list(row.tags or []) != normalized:
+                row.tags = normalized
+                changed = True
         if changed:
             trail.record(
                 session,
@@ -585,6 +606,10 @@ async def create_source(body: NewSource, request: Request, who: Admin = Who):
             storage_target_id=body.storage_target_id,
             storage_mode=body.storage_mode.value if body.storage_mode else None,
         )
+        try:
+            src_tags = tags.normalize_tags(body.target_tags)
+        except ValueError as exc:
+            raise ApiError("invalid_request", str(exc), status=400) from None
         row = Source(
             org_id=who.org_id,
             name=body.name.strip(),
@@ -594,6 +619,8 @@ async def create_source(body: NewSource, request: Request, who: Admin = Who):
             storage_target_id=body.storage_target_id,
             storage_mode=mode,
             storage_interval=body.storage_interval,
+            target_tags=src_tags,
+            fanout_mode=body.fanout_mode,
         )
         session.add(row)
         await session.flush()
@@ -617,6 +644,12 @@ async def change_source(source_id: UUID, body: SourceChange, request: Request, w
         changes = body.model_dump(exclude_none=True, mode="json")
         changes.pop("bundle_id", None)
         params = changes.pop("params", None)
+        changes.pop("target_tags", None)
+        if "target_tags" in body.model_fields_set:
+            try:
+                row.target_tags = tags.normalize_tags(body.target_tags)
+            except ValueError as exc:
+                raise ApiError("invalid_request", str(exc), status=400) from None
         if "storage_target_id" in body.model_fields_set and body.storage_target_id is None:
             row.storage_target_id = None
             row.storage_mode = None
@@ -1027,6 +1060,10 @@ async def create_job(body: NewJob, request: Request, who: Admin = Who):
             on_complete_storage_target_id=body.on_complete_storage_target_id,
             on_complete_webhook_url=clean_webhook,
             on_complete_webhook_secret_ciphertext=secret_cipher,
+            on_complete_changed_only=body.on_complete_changed_only,
+            on_complete_unwrap_json=body.on_complete_unwrap_json,
+            target_tags=body.target_tags,
+            fanout_mode=body.fanout_mode,
         )
         trail.record(
             session,
@@ -1341,6 +1378,8 @@ async def create_export(body: NewExport, request: Request, who: Admin = Who):
             job_id=body.job_id,
             source_id=body.source_id,
             storage_target_id=body.storage_target_id,
+            changed_only=body.changed_only,
+            unwrap_json=body.unwrap_json,
         )
         trail.record(
             session,
@@ -1419,7 +1458,27 @@ async def create_purge(body: NewPurge, request: Request, who: Admin = Who):
 # --- pages, the trail and the live feed ---------------------------------------
 
 
-def _detect_media_type(page_id: UUID, raw_bytes: bytes) -> tuple[str, str]:
+def _detect_media_type(
+    page_id: UUID, raw_bytes: bytes, *, filename_hint: str | None = None
+) -> tuple[str, str]:
+    if filename_hint:
+        low = filename_hint.lower()
+        if low.endswith(".md"):
+            return "text/markdown; charset=utf-8", filename_hint
+        if low.endswith(".json"):
+            return "application/json; charset=utf-8", filename_hint
+        if low.endswith((".html", ".htm")):
+            return "text/html; charset=utf-8", filename_hint
+        if low.endswith(".png"):
+            return "image/png", filename_hint
+        if low.endswith((".jpg", ".jpeg")):
+            return "image/jpeg", filename_hint
+        if low.endswith(".pdf"):
+            return "application/pdf", filename_hint
+        if low.endswith(".txt"):
+            return "text/plain; charset=utf-8", filename_hint
+    if raw_bytes.startswith(b"PK\x03\x04"):
+        return "application/zip", f"page-{page_id}.zip"
     stripped = raw_bytes.lstrip()
     if stripped.startswith((b"{", b"[")):
         return "application/json; charset=utf-8", f"page-{page_id}.json"
@@ -1428,75 +1487,14 @@ def _detect_media_type(page_id: UUID, raw_bytes: bytes) -> tuple[str, str]:
     return "application/octet-stream", f"page-{page_id}.bin"
 
 
-@router.get("/pages")
-async def list_pages(
-    request: Request,
-    job_id: UUID | None = None,
-    source_id: UUID | None = None,
-    http_status: int | None = None,
-    changed: bool | None = None,
-    limit: int = Query(default=500, ge=1, le=1000),
-    offset: int = Query(default=0, ge=0),
-    who: Admin = Who,
-):
-    async with app_state(request).db.read() as session:
-        q = owned(Page, who.org_id)
-        if job_id is not None:
-            await get_owned(session, Job, who.org_id, job_id)
-            q = q.where(Page.job_id == job_id)
-        if source_id is not None:
-            await get_owned(session, Source, who.org_id, source_id)
-            q = q.join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)).where(
-                Job.source_id == source_id
-            )
-        if http_status is not None:
-            q = q.where(Page.http_status == http_status)
-        if changed is not None:
-            q = q.where(Page.changed.is_(changed))
-        total = await session.scalar(select(func.count()).select_from(q.subquery())) or 0
-        rows = list(
-            await session.scalars(
-                q.order_by(Page.fetched_at.desc(), Page.id.desc()).offset(offset).limit(limit)
-            )
-        )
-        copies_by_page: dict[UUID, list[PageCopy]] = defaultdict(list)
-        if rows:
-            copy_rows = list(
-                await session.scalars(
-                    owned(PageCopy, who.org_id).where(PageCopy.page_id.in_([r.id for r in rows]))
-                )
-            )
-            for c in copy_rows:
-                copies_by_page[c.page_id].append(c)
-        return {
-            "pages": [views.page(r, copies_by_page.get(r.id, [])) for r in rows],
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-        }
-
-
-@router.get("/pages/{page_id}/content")
-async def get_page_content(
-    page_id: UUID,
-    request: Request,
-    download: bool = False,
-    timeout_s: float = 30.0,
-    who: Admin = Who,
-):
-    """Fetch offloaded content from server/S3, or relay live from the Vahan."""
+async def _load_page_bytes_or_relay(
+    request: Request, who: Admin, page: Page, *, timeout: float
+) -> bytes:
     state = app_state(request)
-    timeout = max(0.5, min(timeout_s, 60.0))
-
     async with state.db.read() as session:
-        page = await get_owned(session, Page, who.org_id, page_id)
         offloaded = await storage.load_offloaded_bytes(session, state, page)
         if offloaded is not None:
-            media_type, filename = _detect_media_type(page.id, offloaded)
-            headers = (
-                {"Content-Disposition": f'attachment; filename="{filename}"'} if download else {}
-            )
-            return Response(offloaded, media_type=media_type, headers=headers)
+            return offloaded
 
         dev_copy = await session.scalar(
             owned(PageCopy, who.org_id).where(
@@ -1528,7 +1526,7 @@ async def get_page_content(
                 id=req_id,
                 org_id=who.org_id,
                 device_id=device_id,
-                page_id=page_id,
+                page_id=page.id,
                 kind="fetch",
                 status="pending",
                 created_by_user_id=who.user.id,
@@ -1542,12 +1540,12 @@ async def get_page_content(
                 device_id,
                 CommandType.fetch_page.value,
                 FetchPagePayload(
-                    request_id=req_id, page_id=page_id, client_uid=client_uid
+                    request_id=req_id, page_id=page.id, client_uid=client_uid
                 ).model_dump(mode="json"),
                 user_id=who.user.id,
             )
         commands.push(state.hub, [cmd])
-        raw_bytes = await asyncio.wait_for(fut, timeout=timeout)
+        return await asyncio.wait_for(fut, timeout=timeout)
     except asyncio.TimeoutError:
         async with state.db.write() as session:
             row = await session.get(RelayRequest, req_id)
@@ -1562,9 +1560,126 @@ async def get_page_content(
     finally:
         state.hub.drop_relay(req_id)
 
-    media_type, filename = _detect_media_type(page_id, raw_bytes)
+
+@router.get("/pages")
+async def list_pages(
+    request: Request,
+    job_id: UUID | None = None,
+    source_id: UUID | None = None,
+    http_status: int | None = None,
+    changed: bool | None = None,
+    required_tag: str | None = None,
+    url_contains: str | None = None,
+    limit: int = Query(default=500, ge=1, le=1000),
+    offset: int = Query(default=0, ge=0),
+    who: Admin = Who,
+):
+    async with app_state(request).db.read() as session:
+        q = owned(Page, who.org_id)
+        if job_id is not None:
+            await get_owned(session, Job, who.org_id, job_id)
+            q = q.where(Page.job_id == job_id)
+        if source_id is not None:
+            await get_owned(session, Source, who.org_id, source_id)
+            q = q.join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)).where(
+                Job.source_id == source_id
+            )
+        if http_status is not None:
+            q = q.where(Page.http_status == http_status)
+        if changed is not None:
+            q = q.where(Page.changed.is_(changed))
+        if required_tag is not None:
+            q = q.where(Page.required_tag == required_tag.strip().lower())
+        if url_contains:
+            q = q.where(Page.url.contains(url_contains))
+        total = await session.scalar(select(func.count()).select_from(q.subquery())) or 0
+        rows = list(
+            await session.scalars(
+                q.order_by(Page.fetched_at.desc(), Page.id.desc()).offset(offset).limit(limit)
+            )
+        )
+        copies_by_page: dict[UUID, list[PageCopy]] = defaultdict(list)
+        if rows:
+            copy_rows = list(
+                await session.scalars(
+                    owned(PageCopy, who.org_id).where(PageCopy.page_id.in_([r.id for r in rows]))
+                )
+            )
+            for c in copy_rows:
+                copies_by_page[c.page_id].append(c)
+        return {
+            "pages": [views.page(r, copies_by_page.get(r.id, [])) for r in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+
+@router.get("/pages/{page_id}/content")
+async def get_page_content(
+    page_id: UUID,
+    request: Request,
+    download: bool = False,
+    file: str | None = None,
+    timeout_s: float = 30.0,
+    who: Admin = Who,
+):
+    """Fetch offloaded content from server/S3, or relay live from the Vahan."""
+    state = app_state(request)
+    timeout = max(0.5, min(timeout_s, 60.0))
+
+    async with state.db.read() as session:
+        page = await get_owned(session, Page, who.org_id, page_id)
+    raw_bytes = await _load_page_bytes_or_relay(request, who, page, timeout=timeout)
+    if file is not None:
+        artifacts = diff.unpack_page_artifacts(raw_bytes)
+        if artifacts is None or file not in artifacts:
+            raise not_found()
+        raw_bytes = artifacts[file]
+    media_type, filename = _detect_media_type(page.id, raw_bytes, filename_hint=file)
     headers = {"Content-Disposition": f'attachment; filename="{filename}"'} if download else {}
     return Response(raw_bytes, media_type=media_type, headers=headers)
+
+
+@router.get("/pages/{page_id}/diff")
+async def get_page_diff(
+    page_id: UUID,
+    request: Request,
+    context: int = Query(default=3, ge=0, le=20),
+    timeout_s: float = 30.0,
+    who: Admin = Who,
+):
+    """Return unified text diff and structured JSON key delta vs previous version."""
+    state = app_state(request)
+    timeout = max(0.5, min(timeout_s, 60.0))
+    async with state.db.read() as session:
+        page = await get_owned(session, Page, who.org_id, page_id)
+        prev_page = (
+            await get_owned(session, Page, who.org_id, page.previous_page_id)
+            if page.previous_page_id is not None
+            else None
+        )
+    curr_raw: bytes | None = None
+    prev_raw: bytes | None = None
+    if prev_page is not None:
+        try:
+            curr_raw = await _load_page_bytes_or_relay(request, who, page, timeout=timeout)
+        except ApiError:
+            curr_raw = None
+        try:
+            prev_raw = await _load_page_bytes_or_relay(request, who, prev_page, timeout=timeout)
+        except ApiError:
+            prev_raw = None
+    async with state.db.read() as session:
+        return await diff.compute_page_diff(
+            session,
+            state,
+            org_id=who.org_id,
+            page_id=page_id,
+            context=context,
+            current_bytes=curr_raw,
+            previous_bytes=prev_raw,
+        )
 
 
 @router.get("/trail")
@@ -1573,6 +1688,8 @@ async def activity_trail(
     action: str | None = None,
     object_type: str | None = None,
     object_id: UUID | None = None,
+    since: UtcDatetime | None = None,
+    until: UtcDatetime | None = None,
     limit: int = Query(default=200, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     who: Admin = Who,
@@ -1580,11 +1697,19 @@ async def activity_trail(
     async with app_state(request).db.read() as session:
         q = owned(Event, who.org_id)
         if action is not None:
-            q = q.where(Event.action == action)
+            parts = [a.strip() for a in action.split(",") if a.strip()]
+            if len(parts) == 1:
+                q = q.where(Event.action == parts[0])
+            elif parts:
+                q = q.where(Event.action.in_(parts))
         if object_type is not None:
             q = q.where(Event.object_type == object_type)
         if object_id is not None:
             q = q.where(Event.object_id == object_id)
+        if since is not None:
+            q = q.where(Event.at >= since)
+        if until is not None:
+            q = q.where(Event.at <= until)
         total = await session.scalar(select(func.count()).select_from(q.subquery())) or 0
         rows = list(
             await session.scalars(

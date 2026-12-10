@@ -133,6 +133,10 @@ async def test_recipes_api_and_bundle_init_cli(admin, tmp_path):
         "browser-render",
         "discovery-crawler",
         "rss-feed",
+        "news-feed-watcher",
+        "pricing-catalog-monitor",
+        "regulatory-change-watcher",
+        "rag-markdown-sync",
     }
 
     listed = CliRunner().invoke(cli_app, ["bundle", "init", "--list"])

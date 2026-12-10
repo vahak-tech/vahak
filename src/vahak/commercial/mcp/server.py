@@ -32,7 +32,7 @@ from vahak.models import (
     Source,
     SourceRateLimit,
 )
-from vahak.services import exports, jobs, settings, sinks, storage, trail
+from vahak.services import diff, exports, jobs, settings, sinks, storage, trail
 from vahak.services.access import get_owned, owned
 from vahak.state import AppState
 from vahak_protocol.common import StartMode
@@ -180,16 +180,49 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "create_export",
-        "description": "Build a .zip or .jsonl export for a completed job or source.",
+        "description": "Build a .zip, .jsonl, or .csv export for a completed job or source.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "format": {"type": "string", "enum": ["zip", "jsonl"]},
+                "format": {"type": "string", "enum": ["zip", "jsonl", "csv"]},
                 "job_id": {"type": "string"},
                 "source_id": {"type": "string"},
                 "storage_target_id": {"type": "string"},
+                "changed_only": {"type": "boolean"},
+                "unwrap_json": {"type": "boolean"},
             },
             "required": ["format"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_page_diff",
+        "description": (
+            "Compute unified text diff and JSON key delta for a changed page vs its predecessor."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "page_id": {"type": "string"},
+                "context": {"type": "integer", "minimum": 0, "maximum": 20},
+            },
+            "required": ["page_id"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "search_pages",
+        "description": "Search fetched pages by source, job, URL substring, tag, or changed flag.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {"type": "string"},
+                "job_id": {"type": "string"},
+                "url_contains": {"type": "string"},
+                "required_tag": {"type": "string"},
+                "changed": {"type": "boolean"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
+            },
             "additionalProperties": False,
         },
     },
@@ -520,10 +553,44 @@ async def _call_tool(
                         if args.get("storage_target_id")
                         else None
                     ),
+                    changed_only=bool(args.get("changed_only", False)),
+                    unwrap_json=bool(args.get("unwrap_json", False)),
                 )
                 view = views.export_row(exp)
             state.hub.publish(org_id, "export", exp.id)
             return _tool_text(view)
+
+        if name == "get_page_diff":
+            page_id = UUID(str(args["page_id"]))
+            context = max(0, min(int(args.get("context", 3)), 20))
+            async with state.db.read() as session:
+                result = await diff.compute_page_diff(
+                    session, state, org_id=org_id, page_id=page_id, context=context
+                )
+            return _tool_text(result)
+
+        if name == "search_pages":
+            limit = max(1, min(int(args.get("limit", 25)), 100))
+            async with state.db.read() as session:
+                q = owned(Page, org_id)
+                if args.get("job_id"):
+                    q = q.where(Page.job_id == UUID(str(args["job_id"])))
+                if args.get("source_id"):
+                    q = q.join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)).where(
+                        Job.source_id == UUID(str(args["source_id"]))
+                    )
+                if args.get("url_contains"):
+                    q = q.where(Page.url.contains(str(args["url_contains"])))
+                if args.get("required_tag"):
+                    q = q.where(Page.required_tag == str(args["required_tag"]).strip().lower())
+                if "changed" in args and args["changed"] is not None:
+                    q = q.where(Page.changed.is_(bool(args["changed"])))
+                rows = list(
+                    await session.scalars(
+                        q.order_by(Page.fetched_at.desc(), Page.id.desc()).limit(limit)
+                    )
+                )
+            return _tool_text({"pages": [views.page(r) for r in rows]})
 
         return _tool_text(f"Unknown tool: {name}", is_error=True)
     except (ApiError, ValueError, KeyError) as exc:

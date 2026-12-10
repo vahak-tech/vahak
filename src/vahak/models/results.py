@@ -23,6 +23,7 @@ class Page(Base):
         UniqueConstraint("attempt_id"),
         Index(None, "org_id", "job_id", "fetched_at"),
         Index(None, "org_id", "url", "fetched_at"),
+        Index(None, "org_id", "url", "required_tag", "fetched_at"),
     )
 
     id: Mapped[UUID] = pk()
@@ -41,6 +42,7 @@ class Page(Base):
     previous_page_id: Mapped[UUID | None]
     previous_hash: Mapped[str | None]
     changed: Mapped[bool | None]
+    required_tag: Mapped[str] = mapped_column(String(64), default="")
 
 
 class PageCopy(Base):

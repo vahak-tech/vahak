@@ -4,6 +4,26 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-10
+
+Use-case enablers across backend services, APIs, recipes, MCP, and Dashboard SPA (`vahak-protocol` `2.0`–`2.1`).
+
+### Added
+- **Device Tags & Regional Fan-Out (`models`, `0012`, `services.tags`, `services.jobs`, `services.grants`, `services.results`):**
+  - Added `Device.tags`, `Source`/`Job`/`JobSchedule` `target_tags` + `fanout_mode` (`any_one` | `per_tag`), `JobTarget.required_tag` with `(job_id, url, required_tag)` uniqueness, and `Page.required_tag`.
+  - Scheduled targets fan out across requested tags (`per_tag`), `grants.next_attempt` matches eligible device tags and sets `Grant.required_tag`, and `_store_page` tracks `previous_page_id` and `changed` independently per `(source_id, url, required_tag)`.
+  - Syncs `HeartbeatRequest.tags` from Vahan and supports manual editing via `PATCH /api/devices/{id}`.
+- **Script Execution Logs (`Attempt.logs`, `api.views`):** Persists sanitized `AttemptResultRequest.logs` on `Attempt` and returns them on `GET /api/jobs/{id}`, with a Logs Drawer in Job Detail.
+- **Exports, CSV & Multi-Artifact ZIP Support (`services.exports`, `services.sinks`, `api.admin`):**
+  - Added `csv` export format, `changed_only` filtering, and `unwrap_json` item flattening across `/api/exports`, completion sinks (`on_complete_changed_only`, `on_complete_unwrap_json`), and schedules.
+  - Added multi-artifact ZIP unpacking in exports, diffing, and `GET /api/pages/{id}/content?file=...` extraction.
+- **Server-Side Diff & Structured JSON Deltas (`services.diff`, `GET /api/pages/{id}/diff`, `commercial.alerts`):**
+  - Computes unified `difflib` text hunks and flattened JSON key/value deltas (`added`, `removed`, `modified`) with Data Relay fallback, plus `[tag]` and delta summary formatting for `content_changed` alerts.
+- **Trail Filtering & MCP Upgrades (`GET /api/trail`, `commercial.mcp`):** Added `action` (single or comma-separated), `since`, and `until` filters on `/api/trail`; added `get_page_diff` and `search_pages` MCP tools and `csv`/`changed_only`/`unwrap_json` support on `create_export`.
+- **Vertical Recipes & Dashboard SPA (`vahak.recipes`, `dashboard/`):**
+  - Added `news-feed-watcher`, `pricing-catalog-monitor`, `regulatory-change-watcher`, and `rag-markdown-sync` recipes with JSON Schema `parameters_schema`.
+  - Added typed `ParamsForm` renderer, device tag editor/filter, regional matrix & target tag views, Attempt Logs drawer, multi-artifact ZIP preview switcher, server-powered JSON delta diff modal, URL-grouped Change Log, and CSV/filtered export controls.
+
 ## [0.2.0] - 2026-12-10
 
 Dual-dialect database support for **PostgreSQL** and **remote SQLite (Turso / libSQL / rqlite)** alongside zero-config local SQLite (`vahak-protocol` `2.0`, 100% Community `$0`).

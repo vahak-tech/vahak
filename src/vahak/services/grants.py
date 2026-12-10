@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vahak.api.errors import ApiError
 from vahak.config import Config
 from vahak.models import Attempt, Bundle, Device, Job, JobTarget, Source
-from vahak.services import rate_limits
+from vahak.services import rate_limits, tags
 from vahak.services.access import get_owned, owned
 from vahak.services.rate_limits import SLOT_LIFE, RateMemory
 from vahak.services.source_state import source_rules, wire_rules
@@ -62,6 +62,7 @@ async def _build(
         attempt=GrantAttempt(id=attempt.id, number=attempt.number, retry_of=attempt.retry_of),
         job=GrantJob(id=job.id, instruction_version=job.instruction_version),
         endpoint=target.url,
+        required_tag=target.required_tag or None,
         source=GrantSource(id=source.id, name=source.name, base_url=source.base_url),
         # A reference is small, so every grant carries it and a restarted Vahan needs no memory.
         instruction=BundleRef.model_validate(job.instruction) if job.instruction else None,
@@ -124,11 +125,17 @@ def _device_has_browser(device: Device) -> bool:
 
 
 async def _filter_capable(session: AsyncSession, device: Device, jobs: list[Job]) -> list[Job]:
-    if not jobs or _device_has_browser(device):
-        return jobs
-    bundle_ids = {job.bundle_id for job in jobs if job.bundle_id is not None}
+    tag_matched = [
+        job
+        for job in jobs
+        if job.fanout_mode == "per_tag"
+        or tags.device_matches_target(device.tags, "", job.target_tags, job.fanout_mode)
+    ]
+    if not tag_matched or _device_has_browser(device):
+        return tag_matched
+    bundle_ids = {job.bundle_id for job in tag_matched if job.bundle_id is not None}
     if not bundle_ids:
-        return jobs
+        return tag_matched
     rows = await session.execute(
         select(Bundle.id, Bundle.manifest).where(
             Bundle.org_id == device.org_id, Bundle.id.in_(bundle_ids)
@@ -139,7 +146,7 @@ async def _filter_capable(session: AsyncSession, device: Device, jobs: list[Job]
         for bundle_id, manifest in rows
         if isinstance(manifest, dict) and manifest.get("needs_browser")
     }
-    return [job for job in jobs if job.bundle_id not in browser_only]
+    return [job for job in tag_matched if job.bundle_id not in browser_only]
 
 
 async def _candidate_jobs(
@@ -244,6 +251,10 @@ async def next_attempt(
         )
         decisions: dict[str, rate_limits.Decision] = {}
         for target in targets:
+            if not tags.device_matches_target(
+                device.tags, target.required_tag, job.target_tags, job.fanout_mode
+            ):
+                continue
             host = host_of(target.url)
             if host not in decisions:
                 rules = rate_limits.effective(

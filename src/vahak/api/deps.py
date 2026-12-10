@@ -19,7 +19,8 @@ from vahak.state import AppState
 from vahak_protocol.errors import ErrorCode
 from vahak_protocol.version import PROTOCOL_HEADER, PROTOCOL_VERSION, is_compatible
 
-SUPPORTED_MIN = SUPPORTED_MAX = PROTOCOL_VERSION
+SUPPORTED_MIN = "2.0"
+SUPPORTED_MAX = PROTOCOL_VERSION
 SAFE_METHODS = ("GET", "HEAD", "OPTIONS")
 CSRF_HEADER = "X-CSRF-Token"
 

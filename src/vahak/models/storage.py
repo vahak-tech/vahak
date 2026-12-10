@@ -92,7 +92,7 @@ class Export(Base):
         tenant_fk("source_id", "sources"),
         tenant_fk("storage_target_id", "storage_targets"),
         tenant_fk("created_by_user_id", "users"),
-        one_of("format", ("zip", "jsonl")),
+        one_of("format", ("zip", "jsonl", "csv")),
         one_of("status", ExportStatus),
         Index(None, "org_id", "created_at"),
     )
@@ -108,6 +108,8 @@ class Export(Base):
     local_path: Mapped[str | None]
     total_pages: Mapped[int] = mapped_column(default=0)
     size_bytes: Mapped[int | None]
+    changed_only: Mapped[bool] = mapped_column(default=False)
+    unwrap_json: Mapped[bool] = mapped_column(default=False)
     error: Mapped[str | None]
     created_by_user_id: Mapped[UUID | None]
     completed_at: Mapped[datetime | None]

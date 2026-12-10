@@ -32,9 +32,9 @@ async def validate_sink_fields(
     storage_target_id: UUID | None,
     webhook_url: str | None,
 ) -> str | None:
-    if fmt is not None and fmt not in ("zip", "jsonl"):
+    if fmt is not None and fmt not in ("zip", "jsonl", "csv"):
         raise ApiError(
-            ErrorCode.invalid_request, "on_complete_export_format must be 'zip' or 'jsonl'."
+            ErrorCode.invalid_request, "on_complete_export_format must be 'zip', 'jsonl', or 'csv'."
         )
     if storage_target_id is not None:
         target = await get_owned(session, StorageTarget, org_id, storage_target_id)
@@ -108,36 +108,48 @@ async def finalize_job_sink(
         )
 
         if fmt:
-            try:
-                export_row = await exports.create_export(
-                    session,
-                    state,
-                    org_id=org_id,
-                    user_id=None,
-                    fmt=fmt,
-                    job_id=job.id,
-                    storage_target_id=target_id,
-                )
-            except ApiError as exc:
-                log.warning("completion export skipped for job %s: %s", job.id, exc.message)
+            if job.on_complete_changed_only and changed_count == 0:
                 trail.record(
                     session,
                     org_id,
-                    "completion_sink_failed",
+                    "completion_sink_skipped",
                     object_type="job",
                     object_id=job.id,
-                    detail=exc.message,
+                    detail="No changed pages to export.",
                 )
             else:
-                trail.record(
-                    session,
-                    org_id,
-                    "export_created",
-                    object_type="export",
-                    object_id=export_row.id,
-                    format=fmt,
-                    job_id=str(job.id),
-                )
+                try:
+                    export_row = await exports.create_export(
+                        session,
+                        state,
+                        org_id=org_id,
+                        user_id=None,
+                        fmt=fmt,
+                        job_id=job.id,
+                        storage_target_id=target_id,
+                        changed_only=job.on_complete_changed_only,
+                        unwrap_json=job.on_complete_unwrap_json,
+                    )
+                except ApiError as exc:
+                    log.warning("completion export skipped for job %s: %s", job.id, exc.message)
+                    trail.record(
+                        session,
+                        org_id,
+                        "completion_sink_failed",
+                        object_type="job",
+                        object_id=job.id,
+                        detail=exc.message,
+                    )
+                else:
+                    trail.record(
+                        session,
+                        org_id,
+                        "export_created",
+                        object_type="export",
+                        object_id=export_row.id,
+                        format=fmt,
+                        job_id=str(job.id),
+                    )
 
         job.completion_sink_pending = False
         payload = {

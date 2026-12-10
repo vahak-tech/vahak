@@ -302,6 +302,319 @@ vahak bundle sign .
 ```
 """,
     ),
+    Recipe(
+        id="news-feed-watcher",
+        title="News & Article Feed Watcher",
+        summary="Deterministic HTML/RSS headline extractor with keyword filtering and discovery.",
+        runtime="python",
+        tags=("news", "rss", "monitoring", "discovery"),
+        manifest={
+            "entrypoint": "script.py",
+            "python_version": "3.12",
+            "packages": [],
+            "allowed_hosts": [],
+            "limits": {
+                "memory_mb": 256,
+                "cpus": 0.5,
+                "pids": 64,
+                "timeout_s": 30,
+                "output_bytes": 5_000_000,
+            },
+            "needs_browser": False,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "selector": {
+                        "type": "string",
+                        "title": "Item CSS Selector",
+                        "description": "CSS selector for article/item blocks or links",
+                        "default": "article a, .post-title a, item title",
+                    },
+                    "keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "title": "Filter Keywords",
+                        "description": "Optional keywords to filter matched items",
+                    },
+                    "max_items": {
+                        "type": "integer",
+                        "title": "Max Items",
+                        "default": 25,
+                        "minimum": 1,
+                        "maximum": 200,
+                    },
+                    "extract_links": {
+                        "type": "boolean",
+                        "title": "Enqueue Discovered Links",
+                        "default": True,
+                    },
+                },
+            },
+        },
+        script='''"""Deterministic news/feed item watcher for Use Case 1."""
+
+from urllib.parse import urljoin
+
+
+def handle(ctx, ep):
+    resp = ctx.fetch(ep.url)
+    p = ep.params or ctx.params
+    selector = p.get("selector") or "article a, h2 a, item link"
+    keywords = [str(k).strip().lower() for k in (p.get("keywords") or []) if str(k).strip()]
+    max_items = int(p.get("max_items") or 25)
+    items = []
+    discovered = []
+    for el in resp.css(selector):
+        title = " ".join(el.css("::text").getall()).strip()
+        href = el.attrib.get("href") or ""
+        link = urljoin(resp.url, href) if href else resp.url
+        if keywords and not any(k in title.lower() for k in keywords):
+            continue
+        if not title and not href:
+            continue
+        items.append({"title": title, "url": link})
+        if href and href.startswith(("http://", "https://", "/")):
+            discovered.append(link)
+        if len(items) >= max_items:
+            break
+    if p.get("extract_links", True) and discovered:
+        ctx.endpoints(discovered)
+    ctx.log(f"matched {len(items)} news items")
+    ctx.save({"source_url": resp.url, "count": len(items), "items": items})
+''',
+        readme="""# News & Article Feed Watcher
+
+Extracts headlines and article links deterministically (omitting fetch timestamps so unchanged
+feeds produce identical hashes). Configure `selector`, `keywords`, `max_items`, and
+`extract_links` via job or schedule parameters.
+""",
+    ),
+    Recipe(
+        id="pricing-catalog-monitor",
+        title="Regional Pricing & Stock Monitor",
+        summary="Extracts normalized price, currency, and availability per region tag.",
+        runtime="python",
+        tags=("ecommerce", "pricing", "regional", "tags"),
+        manifest={
+            "entrypoint": "script.py",
+            "python_version": "3.12",
+            "packages": [],
+            "allowed_hosts": [],
+            "limits": {
+                "memory_mb": 256,
+                "cpus": 0.5,
+                "pids": 64,
+                "timeout_s": 30,
+                "output_bytes": 2_000_000,
+            },
+            "needs_browser": False,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "title_selector": {
+                        "type": "string",
+                        "title": "Title Selector",
+                        "default": "h1",
+                    },
+                    "price_selector": {
+                        "type": "string",
+                        "title": "Price Selector",
+                        "default": ".price, [data-price]",
+                    },
+                    "stock_selector": {
+                        "type": "string",
+                        "title": "Availability Selector",
+                        "default": ".stock, [data-availability]",
+                    },
+                    "currency": {
+                        "type": "string",
+                        "title": "Currency Code",
+                        "default": "USD",
+                    },
+                },
+            },
+        },
+        script='''"""Normalized SKU pricing and availability monitor for Use Case 2."""
+
+import re
+
+
+def _clean_text(nodes):
+    return " ".join(" ".join(n.css("::text").getall()).split()).strip()
+
+
+def handle(ctx, ep):
+    resp = ctx.fetch(ep.url)
+    p = ep.params or ctx.params
+    title = _clean_text(resp.css(p.get("title_selector") or "h1"))
+    raw_price = _clean_text(resp.css(p.get("price_selector") or ".price, [data-price]"))
+    stock_text = _clean_text(resp.css(p.get("stock_selector") or ".stock, [data-availability]"))
+    match = re.search(r"([0-9]+(?:[.,][0-9]{1,2})?)", raw_price.replace(",", ""))
+    price = float(match.group(1)) if match else None
+    in_stock = "out" not in stock_text.lower() if stock_text else None
+    payload = {
+        "url": resp.url,
+        "title": title,
+        "price": price,
+        "raw_price": raw_price,
+        "currency": p.get("currency") or "USD",
+        "in_stock": in_stock,
+        "stock_text": stock_text,
+    }
+    ctx.log(f"sku={title[:40]!r} price={price} stock={in_stock}")
+    ctx.save(payload)
+''',
+        readme="""# Regional Pricing & Stock Monitor
+
+Pair this bundle with device tags (`us-east`, `eu-west`) and `fanout_mode = "per_tag"` so each
+regional Vahan tracks separate `previous_page_id` histories for the same SKU URL.
+""",
+    ),
+    Recipe(
+        id="regulatory-change-watcher",
+        title="Regulatory & Compliance Watcher",
+        summary="Normalizes HTML notices or PDF filings into deterministic text for diff tracking.",
+        runtime="python",
+        tags=("compliance", "legal", "pdf", "diff"),
+        manifest={
+            "entrypoint": "script.py",
+            "python_version": "3.12",
+            "packages": [],
+            "allowed_hosts": [],
+            "limits": {
+                "memory_mb": 512,
+                "cpus": 1.0,
+                "pids": 64,
+                "timeout_s": 45,
+                "output_bytes": 10_000_000,
+            },
+            "needs_browser": False,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "content_selector": {
+                        "type": "string",
+                        "title": "Main Content Selector",
+                        "default": "main, article, body",
+                    },
+                    "keywords": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "title": "Compliance Keywords",
+                    },
+                },
+            },
+        },
+        script='''"""Deterministic HTML/PDF regulatory filing monitor for Use Case 3."""
+
+
+def handle(ctx, ep):
+    resp = ctx.fetch(ep.url)
+    p = ep.params or ctx.params
+    ctype = (resp.headers.get("content-type") or "").lower()
+    if "application/pdf" in ctype or resp.url.lower().endswith(".pdf"):
+        text = ctx.pdf_text(resp)
+        title = resp.url.rsplit("/", 1)[-1]
+    else:
+        sel = p.get("content_selector") or "main, article, body"
+        nodes = resp.css(sel) or [resp]
+        parts = [" ".join(n.css("::text").getall()).split() for n in nodes]
+        text = " ".join(w for group in parts for w in group).strip()
+        title = " ".join(resp.css("title::text").getall()).strip()
+    keywords = [str(k).strip() for k in (p.get("keywords") or []) if str(k).strip()]
+    hits = [k for k in keywords if k.lower() in text.lower()]
+    ctx.log(f"extracted {len(text)} chars, keyword_hits={hits}")
+    ctx.save({"url": resp.url, "title": title, "keyword_hits": hits, "text": text})
+''',
+        readme="""# Regulatory & Compliance Watcher
+
+Extracts normalized text from regulatory HTML pages or PDF filings (via `ctx.pdf_text`) and saves
+deterministic JSON so `GET /api/pages/{id}/diff` and alerts highlight every clause change.
+""",
+    ),
+    Recipe(
+        id="rag-markdown-sync",
+        title="Docs-to-Markdown RAG Sync",
+        summary=("Converts documentation pages to Markdown and saves dual JSON + .md artifacts."),
+        runtime="python",
+        tags=("rag", "markdown", "docs", "multi-artifact"),
+        manifest={
+            "entrypoint": "script.py",
+            "python_version": "3.12",
+            "packages": [],
+            "allowed_hosts": [],
+            "limits": {
+                "memory_mb": 512,
+                "cpus": 1.0,
+                "pids": 64,
+                "timeout_s": 45,
+                "output_bytes": 10_000_000,
+            },
+            "needs_browser": False,
+            "parameters_schema": {
+                "type": "object",
+                "properties": {
+                    "content_selector": {
+                        "type": "string",
+                        "title": "Documentation Body Selector",
+                        "default": "main, article",
+                    },
+                    "follow_prefix": {
+                        "type": "string",
+                        "title": "Follow URL Prefix",
+                        "description": "Optional prefix for child doc links to enqueue",
+                    },
+                    "max_links": {
+                        "type": "integer",
+                        "title": "Max Child Links",
+                        "default": 50,
+                        "minimum": 0,
+                        "maximum": 500,
+                    },
+                },
+            },
+        },
+        script='''"""Multi-artifact HTML-to-Markdown crawler for Use Case 4."""
+
+from urllib.parse import urljoin
+
+
+def handle(ctx, ep):
+    resp = ctx.fetch(ep.url)
+    p = ep.params or ctx.params
+    selector = p.get("content_selector") or "main, article"
+    markdown = ctx.markdown(resp, selector=selector) or ctx.markdown(resp)
+    title = " ".join(resp.css("title::text, h1::text").getall()).strip()
+    prefix = (p.get("follow_prefix") or "").strip()
+    max_links = int(p.get("max_links") or 50)
+    links = []
+    if max_links > 0:
+        for href in resp.css("a::attr(href)").getall():
+            abs_url = urljoin(resp.url, href).split("#", 1)[0]
+            if prefix and not abs_url.startswith(prefix):
+                continue
+            if abs_url.startswith(("http://", "https://")) and abs_url not in links:
+                links.append(abs_url)
+            if len(links) >= max_links:
+                break
+        if links:
+            ctx.endpoints(links)
+    payload = {
+        "url": resp.url,
+        "title": title,
+        "links_discovered": len(links),
+        "chars": len(markdown),
+    }
+    ctx.save(payload)
+    ctx.save_text(markdown, name="document", ext="md")
+    ctx.log(f"saved document.md ({len(markdown)} chars, {len(links)} links)")
+''',
+        readme="""# Docs-to-Markdown RAG Sync
+
+Uses `ctx.markdown(resp, selector=...)` to strip navigation/chrome and emit both `result.json`
+metadata and `document.md` in a single multi-artifact ZIP archive, plus `changed_only` exports.
+""",
+    ),
 ]
 
 RECIPES: dict[str, Recipe] = {r.id: r for r in _RECIPES_LIST}

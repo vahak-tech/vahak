@@ -35,6 +35,7 @@ from vahak.services import (
     sinks,
     source_state,
     storage,
+    tags,
     trail,
 )
 from vahak.services.access import get_owned, owned
@@ -334,6 +335,11 @@ async def heartbeat(
             capabilities["network"] = body.network.model_dump()
         if body.disk_free_bytes is not None:
             capabilities["disk_free_bytes"] = body.disk_free_bytes
+        if body.tags is not None:
+            try:
+                device.tags = tags.normalize_tags(body.tags)
+            except ValueError as exc:
+                raise ApiError(ErrorCode.invalid_request, str(exc)) from None
         if body.purge_mode:
             device.purge_mode = body.purge_mode.value
         if body.sandbox:

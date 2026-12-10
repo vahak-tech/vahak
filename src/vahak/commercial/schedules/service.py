@@ -16,7 +16,7 @@ from vahak.commercial.schedules import cron
 from vahak.commercial.store import current_entitlements
 from vahak.ids import new_id, utcnow
 from vahak.models import DeviceCommand, Job, JobSchedule, ScheduleRun, Source
-from vahak.services import jobs, sinks, trail
+from vahak.services import jobs, sinks, tags, trail
 from vahak.services.access import get_owned, owned
 from vahak.state import AppState
 from vahak_protocol.common import JobStatus
@@ -338,10 +338,27 @@ async def create_schedule(
     on_complete_storage_target_id: UUID | None = None,
     on_complete_webhook_url: str | None = None,
     on_complete_webhook_secret: str | None = None,
+    on_complete_changed_only: bool = False,
+    on_complete_unwrap_json: bool = False,
+    target_tags: list[str] | None = None,
+    fanout_mode: str | None = None,
 ) -> JobSchedule:
     source = await get_owned(session, Source, org_id, source_id)
     if source.archived_at is not None:
         raise ApiError(ErrorCode.conflict, "The source is archived.")
+    try:
+        resolved_tags = (
+            list(source.target_tags or [])
+            if target_tags is None
+            else tags.normalize_tags(target_tags)
+        )
+        resolved_fanout = (
+            source.fanout_mode or "any_one"
+            if fanout_mode is None
+            else tags.normalize_fanout_mode(fanout_mode)
+        )
+    except ValueError as exc:
+        raise ApiError(ErrorCode.invalid_request, str(exc)) from None
     clean_name = name.strip()
     if not clean_name:
         raise ApiError(ErrorCode.invalid_request, "Schedule name cannot be empty.")
@@ -412,6 +429,10 @@ async def create_schedule(
             if on_complete_webhook_secret
             else None
         ),
+        on_complete_changed_only=on_complete_changed_only,
+        on_complete_unwrap_json=on_complete_unwrap_json,
+        target_tags=resolved_tags,
+        fanout_mode=resolved_fanout,
         next_slot_at=next_slot,
         next_run_at=next_run,
         created_by_user_id=user_id,
@@ -450,6 +471,10 @@ async def update_schedule(
     on_complete_storage_target_id: UUID | None = None,
     on_complete_webhook_url: str | None = None,
     on_complete_webhook_secret: str | None = None,
+    on_complete_changed_only: bool | None = None,
+    on_complete_unwrap_json: bool | None = None,
+    target_tags: list[str] | None = None,
+    fanout_mode: str | None = None,
     fields_set: set[str] | None = None,
 ) -> JobSchedule:
     fs = fields_set or set()
@@ -511,6 +536,20 @@ async def update_schedule(
 
     if "on_complete_export_format" in fs:
         row.on_complete_export_format = on_complete_export_format
+    if "on_complete_changed_only" in fs and on_complete_changed_only is not None:
+        row.on_complete_changed_only = on_complete_changed_only
+    if "on_complete_unwrap_json" in fs and on_complete_unwrap_json is not None:
+        row.on_complete_unwrap_json = on_complete_unwrap_json
+    if "target_tags" in fs:
+        try:
+            row.target_tags = tags.normalize_tags(target_tags)
+        except ValueError as exc:
+            raise ApiError(ErrorCode.invalid_request, str(exc)) from None
+    if "fanout_mode" in fs and fanout_mode is not None:
+        try:
+            row.fanout_mode = tags.normalize_fanout_mode(fanout_mode)
+        except ValueError as exc:
+            raise ApiError(ErrorCode.invalid_request, str(exc)) from None
     if "on_complete_storage_target_id" in fs:
         row.on_complete_storage_target_id = on_complete_storage_target_id
     if "on_complete_webhook_url" in fs:
@@ -654,6 +693,10 @@ async def _launch_job_for_slot(
         on_complete_storage_target_id=schedule.on_complete_storage_target_id,
         on_complete_webhook_url=schedule.on_complete_webhook_url,
         on_complete_webhook_secret_ciphertext=schedule.on_complete_webhook_secret_ciphertext,
+        on_complete_changed_only=schedule.on_complete_changed_only,
+        on_complete_unwrap_json=schedule.on_complete_unwrap_json,
+        target_tags=list(schedule.target_tags or []),
+        fanout_mode=schedule.fanout_mode or "any_one",
     )
     schedule.last_run_at = now
     schedule.last_job_id = job.id

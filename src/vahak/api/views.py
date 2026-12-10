@@ -54,6 +54,7 @@ def device(
             "last_seen_at",
             "sandbox_status",
             "pinned_key_fingerprint",
+            "tags",
             "purge_mode",
             "assigned_job_id",
             "paired_at",
@@ -140,6 +141,8 @@ def source(row: Source, rules: list[SourceRateLimit]) -> dict:
             "storage_target_id",
             "storage_mode",
             "storage_interval",
+            "target_tags",
+            "fanout_mode",
             "total_runs",
             "last_run_at",
             "last_run_status",
@@ -171,6 +174,10 @@ def job(row: Job, source_name: str, counts: dict[str, int]) -> dict:
             "on_complete_export_format",
             "on_complete_storage_target_id",
             "on_complete_webhook_url",
+            "on_complete_changed_only",
+            "on_complete_unwrap_json",
+            "target_tags",
+            "fanout_mode",
             "created_at",
         ),
         "parent_job_id": str(row.parent_job_id) if row.parent_job_id else None,
@@ -182,7 +189,10 @@ def job(row: Job, source_name: str, counts: dict[str, int]) -> dict:
 
 
 def target(row: JobTarget) -> dict:
-    return pick(row, "id", "url", "status", "attempts_made", "origin", "updated_at")
+    return {
+        **pick(row, "id", "url", "status", "attempts_made", "origin", "updated_at"),
+        "required_tag": row.required_tag or None,
+    }
 
 
 def attempt(row: Attempt, url: str, device_name: str) -> dict:
@@ -207,6 +217,7 @@ def attempt(row: Attempt, url: str, device_name: str) -> dict:
             "navigations_seen",
             "sandbox_exit_code",
             "sandbox_killed_by_limit",
+            "logs",
         ),
         "url": url,
         "device_name": device_name,
@@ -252,6 +263,7 @@ def page(row: Page, copies: list[PageCopy] | None = None) -> dict:
             "previous_hash",
             "changed",
         ),
+        "required_tag": row.required_tag or None,
         "copies": [page_copy(c) for c in copy_list],
         "locations": sorted(
             {c.location for c in copy_list if c.deleted_at is None and c.status == "stored"}
@@ -288,6 +300,8 @@ def export_row(row: Export) -> dict:
             "object_key",
             "total_pages",
             "size_bytes",
+            "changed_only",
+            "unwrap_json",
             "error",
             "completed_at",
             "expires_at",
@@ -357,6 +371,10 @@ def schedule(row: JobSchedule, source_name: str = "") -> dict:
             "on_complete_export_format",
             "on_complete_storage_target_id",
             "on_complete_webhook_url",
+            "on_complete_changed_only",
+            "on_complete_unwrap_json",
+            "target_tags",
+            "fanout_mode",
             "next_slot_at",
             "next_run_at",
             "last_run_at",
