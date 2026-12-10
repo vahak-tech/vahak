@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to `vahak` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.1.0] - 2026-12-10
+
+Initial public release of the Vahak fleet control plane and dashboard SPA (`vahak-protocol` `2.0`).
+
+### Added — Community Core (`$0`)
+- **Control plane server & schema (`vahak.app`, `vahak.models`, migrations `0001`–`0011`):** FastAPI + async SQLite (`aiosqlite` WAL) backend with strict `org_id` composite foreign-key tenant isolation, Argon2id operator auth, `read_only` demo support, CSRF protection, and SSE live hubs.
+- **Fleet & politeness scheduling (`vahak.services`):** Device pairing/approval/revocation, Ed25519 signed bundle registry, shared IP/domain concurrency & backoff pacing (`RateLimitState`, `grants.py`), `after_endpoints` / `as_they_arrive` follow-up pipelines, and 30-second background reaper recovery (`vahak.tasks.reaper`).
+- **Storage, delta detection & exports (`vahak.services.results`, `s3`, `exports`, `purges`):** Content-hash delta tracking (`changed`, `previous_hash`, `previous_page_id`), reactive/periodic S3-compatible offload, on-demand Data Relay streaming, `.zip` / `.jsonl` exports, and coordinated edge purges.
+- **Dashboard SPA (`dashboard/` → `src/vahak/dashboard/static/`):** Astro + React UI for Fleet Overview, Devices, Sources, Bundles, Jobs (live attempts, fetched pages with `New`/`Same`/`Changed` badges), Hosts, Storage, Events, and License status.
+- **Production deployment (`deploy/`):** Caddy reverse proxy, systemd service unit, SQLite backup scripts, and operations guide (`deploy/RUNBOOK.md`).
+
+### Added — Commercial Pro+ Capabilities (`vahak.commercial`, Elastic License 2.0)
+- **Offline Ed25519 licensing:** Embedded vendor key verification (`vhk_lic_...` tokens) with strict edition rules (`pro`, `team`, `enterprise`), 14-day expiry soft grace fallback to Community without disrupting core jobs, `GET/PUT/DELETE /api/license`, and `vahak license install|status|remove`.
+- **Full recurring scheduler (`vahak.commercial.schedules`):** Event-driven `ScheduleEngine` precision wakeup loop + drift-free slot tracking (`next_slot_at`), IANA/DST-aware 5-field cron & interval parser, quiet windows (`skip` | `defer`), deterministic jitter, `starts_at`/`ends_at`/`max_runs` bounds, `run_once`/`skip`/`catchup` misfire policies, `skip`/`allow`/`queue`/`cancel_previous` overlap policies, consecutive-failure auto-pause circuit breaker, `ScheduleRun` history ledger (`/api/schedules/{id}/runs`), dynamic URL/parameter templates, `/schedules` dashboard view, and `vahak schedule list|runs|run`.
+- **Outbound alerts & completion sinks (`vahak.commercial.alerts`, `sinks`):** Signed HMAC-SHA256 webhooks, Slack, Discord, and SMTP email channels, plus automatic `.zip`/`.jsonl` export and completion webhook delivery on job finish.
+- **MCP server (`vahak.commercial.mcp`):** JSON-RPC 2.0 Model Context Protocol server over stdio (`vahak mcp`) and `POST /api/mcp` with read-only user enforcement.

@@ -1,15 +1,43 @@
 # Vahak (The Carrier)
 
-Vahak is a lightweight, **polite-by-design** fleet control plane for web data pipelines. The server (`vahak`) hands out one page at a time to small worker nodes (`vahan`) running on your machines inside locked Podman containers.
+Vahak is a lightweight, **polite-by-design** fleet control plane for recurring web data pipelines. The server (`vahak`) dispatches one granted page at a time to worker nodes ([`vahan`](https://github.com/vahak-tech/vahan)) running on your machines inside locked Podman containers.
 
-Vahak honours `robots.txt`, shares rate limits per domain/host and egress IP, and keeps fetched page contents on the Vahan that fetched them.
+Vahak honours `robots.txt`, coordinates shared rate limits across your egress IPs and domains, tracks content-hash deltas, and keeps scraped page payloads on the Vahan that fetched them (with optional S3 offload and on-demand Data Relay streaming).
+
+## Installation
+
+Requires Python 3.10+.
+
+```sh
+pip install vahak
+# optional: include the worker in the same environment
+pip install "vahak[local-worker]"
+```
+
+## Quick Start
+
+```sh
+export VAHAK_DATA_DIR=./vahak-data
+export VAHAK_ADMIN_EMAIL=admin@example.test
+export VAHAK_ADMIN_PASSWORD='Choose-A-Strong-Password-12'
+
+vahak migrate
+vahak keys generate
+vahak serve --host 127.0.0.1 --port 8080
+```
+
+## Community vs. Commercial Pro+
+
+- **Community (`$0`, Elastic License 2.0):** Single operator + unlimited `read_only` demo users, unlimited Vahans and runs, device pairing & key rotation, Ed25519 signed bundles, shared politeness/backoff rate limits, follow-up discovery jobs, content-hash change tracking (`New` / `Same` / `Changed`), S3 offload, Data Relay, `.zip`/`.jsonl` exports, and purges.
+- **Pro (`vahak.commercial`):** Offline Ed25519 signed license keys (`vahak license install`), timezone/DST-aware cron & interval scheduling (`vahak schedule`), misfire/overlap/failure circuit-breaker policies, outbound alert channels (signed webhooks, Slack, Discord, SMTP email) & auto-export/webhook completion sinks, plus the Model Context Protocol server (`vahak mcp` / `POST /api/mcp`).
 
 ## Repository Layout
 
-- `src/vahak/`: FastAPI server, async SQLite models, migrations, CLI, and built dashboard assets
+- `src/vahak/`: FastAPI server, async SQLite (`aiosqlite` WAL) models, migrations (`0001`–`0011`), CLI, commercial modules (`src/vahak/commercial/`), and built dashboard SPA
 - `dashboard/`: Astro + React SPA built into `src/vahak/dashboard/static/`
 - `deploy/`: Caddyfile, systemd units, SQLite backup scripts, and [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)
-- `tests/server/`: Server unit/API tests (run standalone without `vahan`)
+- `docs/`: Walkthrough guide in [`docs/demo-script.md`](docs/demo-script.md)
+- `tests/server/`: Server API & licensing/scheduling tests (run standalone without `vahan`)
 - `tests/e2e/`: End-to-end server + `vahan` worker tests
 - `tools/`: [`check_wheel.py`](tools/check_wheel.py), [`gate2_check.py`](tools/gate2_check.py), [`dashboard_check.py`](tools/dashboard_check.py)
 
@@ -17,11 +45,12 @@ Vahak honours `robots.txt`, shares rate limits per domain/host and egress IP, an
 
 ```sh
 uv sync
-uv run pytest -q tests/server
-uv run pytest -q
+uv run pytest -q tests/server tests/e2e
 uv run ruff check . && uv run ruff format --check .
 cd dashboard && npm ci && npm run check && npm run build
 uv run python tools/check_wheel.py
 ```
 
 For multi-repo editable development alongside `../vahak-protocol` and `../vahan`, run `uv sync --all-packages` from the parent workspace directory.
+
+See [`CHANGELOG.md`](CHANGELOG.md) for release history and [`LICENSE`](LICENSE) for Elastic License 2.0 terms.

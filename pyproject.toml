@@ -6,8 +6,23 @@ build-backend = "hatchling.build"
 name = "vahak"
 version = "0.1.0"
 description = "Vahak: lightweight fleet control for web data pipelines"
+readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
+authors = [{ name = "Bhavesh Mankar", email = "bhaweshmankar2002@gmail.com" }]
+keywords = ["vahak", "vahan", "web-data", "pipelines", "cron", "mcp"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: Other/Proprietary License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Typing :: Typed",
+]
 dependencies = [
     "vahak-protocol>=0.1,<0.2",
     "fastapi>=0.110.0",
@@ -23,6 +38,12 @@ dependencies = [
     "tzdata>=2024.1; sys_platform == 'win32'",
     "uuid6>=2024.1.12",
 ]
+
+[project.urls]
+Homepage = "https://vahak.tech"
+Repository = "https://github.com/vahak-tech/vahak"
+Changelog = "https://github.com/vahak-tech/vahak/blob/main/CHANGELOG.md"
+Issues = "https://github.com/vahak-tech/vahak/issues"
 
 [project.optional-dependencies]
 local-worker = ["vahan>=0.1,<0.2"]
