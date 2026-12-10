@@ -13,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
 from sse_starlette import EventSourceResponse, ServerSentEvent
 
-from vahak import signing
+from vahak import recipes, signing
 from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError, not_found
@@ -49,6 +49,7 @@ from vahak.services import (
     pairing,
     purges,
     rate_limits,
+    seeds,
     settings,
     sinks,
     source_state,
@@ -172,6 +173,13 @@ class NewJob(Strict):
     on_complete_storage_target_id: UUID | None = None
     on_complete_webhook_url: str | None = Field(default=None, max_length=2048)
     on_complete_webhook_secret: str | None = Field(default=None, max_length=512)
+
+
+class SeedDiscoverRequest(Strict):
+    url: str | None = Field(default=None, max_length=2048)
+    xml: str | None = Field(default=None, max_length=2_000_000)
+    filter_contains: str = Field(default="", max_length=256)
+    limit: int = Field(default=500, ge=1, le=2000)
 
 
 class NewAlertChannel(Strict):
@@ -668,6 +676,25 @@ async def push_source_pages(
     if cmds:
         commands.push(state.hub, cmds)
     return {"commands_queued": len(cmds)}
+
+
+@router.get("/bundles/recipes")
+async def list_bundle_recipes():
+    return {"recipes": [r.to_view() for r in recipes.list_recipes()]}
+
+
+@router.post("/seeds/discover")
+async def discover_seed_urls(body: SeedDiscoverRequest, request: Request, who: Admin = Who):
+    state = app_state(request)
+    async with state.db.read() as session:
+        return await seeds.discover_seeds(
+            session,
+            state,
+            url=body.url,
+            xml=body.xml,
+            filter_contains=body.filter_contains,
+            limit=body.limit,
+        )
 
 
 @router.get("/bundles")
