@@ -142,6 +142,7 @@ async def finalize_job_sink(
         job.completion_sink_pending = False
         payload = {
             "job_id": str(job.id),
+            "parent_job_id": str(job.parent_job_id) if job.parent_job_id else None,
             "source_id": str(job.source_id),
             "schedule_id": str(job.schedule_id) if job.schedule_id else None,
             "status": job.status,
