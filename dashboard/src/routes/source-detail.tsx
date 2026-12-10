@@ -762,7 +762,7 @@ function StartJobSection({ source }: { source: Source }) {
   return (
     <Section
       title="Start a job"
-      description="One address per line. Each page is one request, counted once whether it succeeds or fails. Failed pages are not retried by themselves."
+      description="One address per line. Each page runs once inside its container sandbox; failed pages are not retried automatically."
     >
       <form onSubmit={submit} className="grid max-w-2xl gap-3">
         <Textarea

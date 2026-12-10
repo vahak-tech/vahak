@@ -5,8 +5,7 @@ export const POLICIES: { value: string; label: string; text: string }[] = [
   { value: "auto", label: "Automatic", text: "Pause on that egress IP until the block clears or is lifted." },
   { value: "queue", label: "Back to the queue", text: "Return the page to the queue so another healthy device can take it." },
   { value: "pause", label: "Pause job", text: "Pause the entire job until the block is lifted or you resume it." },
-  { value: "swap", label: "Swap on device", text: "Let the device fall through to another job when this one is blocked." },
-  { value: "other_source", label: "Switch source", text: "Move the device to work from another source until this host clears." },
+  { value: "other_source", label: "Switch source", text: "Allow the device to run queued jobs from other sources while this source is blocked." },
 ];
 
 const ITEMS = Object.fromEntries(POLICIES.map((p) => [p.value, p.label]));
