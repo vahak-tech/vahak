@@ -276,6 +276,7 @@ def upgrade() -> None:
         ["parent_job_id"],
         unique=True,
         sqlite_where=sa.text("parent_job_id IS NOT NULL"),
+        postgresql_where=sa.text("parent_job_id IS NOT NULL"),
     )
     op.create_index(
         "ix_job_targets_org_id_job_id_status_created_at",
@@ -298,6 +299,7 @@ def upgrade() -> None:
         ["device_id"],
         unique=True,
         sqlite_where=sa.text("status = 'running'"),
+        postgresql_where=sa.text("status = 'running'"),
     )
     op.create_index(
         "uq_attempts_running_target",
@@ -305,6 +307,7 @@ def upgrade() -> None:
         ["target_id"],
         unique=True,
         sqlite_where=sa.text("status = 'running'"),
+        postgresql_where=sa.text("status = 'running'"),
     )
 
 

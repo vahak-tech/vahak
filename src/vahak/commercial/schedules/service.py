@@ -973,6 +973,7 @@ async def run_due_schedules(
             select(JobSchedule)
             .where(JobSchedule.enabled.is_(True), JobSchedule.queued_runs > 0)
             .order_by(JobSchedule.next_run_at, JobSchedule.id)
+            .with_for_update(skip_locked=True)
         )
     )
     for sched in queued:
@@ -1000,6 +1001,7 @@ async def run_due_schedules(
             select(JobSchedule)
             .where(JobSchedule.enabled.is_(True), JobSchedule.next_run_at <= now_utc)
             .order_by(JobSchedule.next_run_at, JobSchedule.id)
+            .with_for_update(skip_locked=True)
         )
     )
     for sched in due:

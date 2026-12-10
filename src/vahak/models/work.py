@@ -117,6 +117,7 @@ class Job(Base):
             "parent_job_id",
             unique=True,
             sqlite_where=text("parent_job_id IS NOT NULL"),
+            postgresql_where=text("parent_job_id IS NOT NULL"),
         ),
         Index(None, "org_id", "status", "queued_at"),
     )
@@ -189,12 +190,14 @@ class Attempt(Base):
             "target_id",
             unique=True,
             sqlite_where=text("status = 'running'"),
+            postgresql_where=text("status = 'running'"),
         ),
         Index(
             "uq_attempts_running_device",
             "device_id",
             unique=True,
             sqlite_where=text("status = 'running'"),
+            postgresql_where=text("status = 'running'"),
         ),
         Index(None, "org_id", "job_id", "started_at"),
         Index(None, "status", "egress_ip"),
