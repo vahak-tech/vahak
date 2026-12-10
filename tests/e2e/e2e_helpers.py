@@ -93,7 +93,9 @@ class Pilot:
         self.public = base64.b64encode(raw).decode()
         self.fingerprint = key_fingerprint(self.public)
 
-    def sign(self, data: bytes, manifest: BundleManifest, *, org=ORG, version=1, expires=None):
+    def sign(
+        self, data: bytes, manifest: BundleManifest, *, org=ORG, version=1, expires=None
+    ):
         claims = BundleSignatureClaims(
             sha256=hashlib.sha256(data).hexdigest(),
             manifest=manifest,
@@ -101,7 +103,9 @@ class Pilot:
             org_id=org,
             expires_at=expires or datetime.now(timezone.utc) + timedelta(days=30),
         )
-        signature = base64.b64encode(self.private.sign(signing_payload(claims))).decode()
+        signature = base64.b64encode(
+            self.private.sign(signing_payload(claims))
+        ).decode()
         return BundleSignature(
             claims=claims, signature=signature, key_fingerprint=self.fingerprint
         ).model_dump_json()
@@ -111,7 +115,9 @@ def manifest(**changes) -> BundleManifest:
     base = dict(
         entrypoint="script.py",
         python_version="3.12",
-        limits=BundleLimits(memory_mb=256, cpus=1, pids=64, timeout_s=60, output_bytes=1_000_000),
+        limits=BundleLimits(
+            memory_mb=256, cpus=1, pids=64, timeout_s=60, output_bytes=1_000_000
+        ),
     )
     return BundleManifest(**{**base, **changes})
 
@@ -172,7 +178,9 @@ class Site:
         self.server.block_on_close = False
         self.port = self.server.server_address[1]
         self.thread = threading.Thread(
-            target=self.server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+            target=self.server.serve_forever,
+            kwargs={"poll_interval": 0.05},
+            daemon=True,
         )
         self.thread.start()
 
