@@ -4,6 +4,16 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-10
+
+UI polish & observability improvements built cleanly over `0.1.0` endpoints (`vahak-protocol` `2.0`, zero schema migrations).
+
+### Added — Dashboard SPA (`dashboard/` → `src/vahak/dashboard/static/`)
+- **Change-status filters on `JobDetail`:** Added `All`, `Changed`, `New`, and `Same` filter chips on the Fetched pages pane wired to `GET /api/pages?changed=...`.
+- **Export JSONL on `JobDetail`:** Added **Export JSONL** action alongside **Export ZIP** in the Fetched pages toolbar (`POST /api/exports` with `format: "jsonl"`).
+- **Completion sinks in `StartJobSection`:** Exposed `on_complete_storage_target_id`, `on_complete_webhook_url`, and optional `on_complete_webhook_secret` when starting or saving a job from `/sources/:id`.
+- **Source Change Log & Rich Preview / Diff Viewer:** Added a **Change Log** tab on `/sources/:id` displaying cross-job URL captures and hash deltas, switchable **Pretty JSON**, **Table**, **Markdown**, and **Raw** preview modes, and a client-side **Diff Viewer** comparing `page_id` against `previous_page_id`.
+
 ## [0.1.0] - 2026-12-10
 
 Initial public release of the Vahak fleet control plane and dashboard SPA (`vahak-protocol` `2.0`).

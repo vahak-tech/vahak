@@ -1,8 +1,22 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { AlertTriangle, ArrowLeft, Plus, Trash2, X } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Plus, Trash2, X } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import {
+  ChangeBadge,
+  ChangeFilterBar,
+  PageDiffDialog,
+  PagePreviewDialog,
+  changeQuerySuffix,
+  downloadPageContent,
+  filterPagesByChange,
+  loadPageDiff,
+  loadPagePreview,
+  type ChangeFilter,
+  type PageDiffState,
+  type PagePreviewState,
+} from "@/components/app/page-preview";
 import {
   ProScheduleNotice,
   ScheduleFormDialog,
@@ -27,6 +41,7 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import {
   api,
@@ -38,13 +53,14 @@ import {
   type HostState,
   type Job,
   type JobSchedule,
+  type PageRecord,
   type Source,
   type StorageTarget,
 } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
 import { useReadOnly, useSession } from "@/lib/session";
 import { toast } from "@/lib/toast";
-import { hostOf, plural, words } from "@/lib/utils";
+import { absolute, bytes, hostOf, plural, shortHash, words } from "@/lib/utils";
 
 const DISMISSED = "vahak-dismissed-warnings";
 function readDismissed(): string[] {
@@ -69,6 +85,7 @@ export function SourceDetail() {
   const readOnly = useReadOnly();
   const scheduledJobsLicensed = Boolean(me.entitlements?.features.scheduled_jobs);
   const [dismissed, setDismissed] = useState<string[]>(readDismissed);
+  const [tab, setTab] = useState<"overview" | "changelog">("overview");
   const [editing, setEditing] = useState(false);
   const [archiving, setArchiving] = useState(false);
 
@@ -156,7 +173,18 @@ export function SourceDetail() {
         }
       />
 
-      <div className="mb-6 flex flex-col gap-3">
+      <Tabs value={tab} onValueChange={(v) => setTab(v as "overview" | "changelog")} className="mb-6">
+        <TabsList>
+          <TabsTrigger value="overview">Configuration &amp; Jobs</TabsTrigger>
+          <TabsTrigger value="changelog">Change Log</TabsTrigger>
+        </TabsList>
+      </Tabs>
+
+      {tab === "changelog" ? (
+        <SourceChangeLogSection sourceId={source.id} />
+      ) : (
+        <>
+          <div className="mb-6 flex flex-col gap-3">
         {!source.instruction && (
           <Alert variant="warn">
             <AlertTriangle />
@@ -210,7 +238,7 @@ export function SourceDetail() {
         licensed={scheduledJobsLicensed}
         onChanged={reload}
       />
-      <StartJobSection source={source} />
+      <StartJobSection source={source} targets={targets} />
 
       <Section title="Jobs for this source">
         {jobs.length === 0 ? (
@@ -248,6 +276,8 @@ export function SourceDetail() {
           </Table>
         )}
       </Section>
+        </>
+      )}
 
       <EditDialog source={source} open={editing} onOpenChange={setEditing} onSaved={reload} />
       <Confirm
@@ -713,16 +743,184 @@ function StorageSection({
   );
 }
 
-function StartJobSection({ source }: { source: Source }) {
+function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
+  const [changeFilter, setChangeFilter] = useState<ChangeFilter>("all");
+  const [preview, setPreview] = useState<PagePreviewState | null>(null);
+  const [diff, setDiff] = useState<PageDiffState | null>(null);
+  const [loadingPageId, setLoadingPageId] = useState<string | null>(null);
+
+  const { data, error, loading, reload } = useQuery(
+    `source-pages:${sourceId}:${changeFilter}`,
+    () =>
+      api<{ pages: PageRecord[]; total: number }>(
+        "GET",
+        `/pages?source_id=${sourceId}&limit=200${changeQuerySuffix(changeFilter)}`,
+      ),
+    { on: (c) => c.type === "job" || (c.type === "source" && c.id === sourceId) },
+  );
+
+  const pages = useMemo(
+    () => filterPagesByChange(data?.pages ?? [], changeFilter),
+    [data?.pages, changeFilter],
+  );
+
+  async function viewPage(p: PageRecord) {
+    setLoadingPageId(p.id);
+    try {
+      setPreview(await loadPagePreview(p));
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setLoadingPageId(null);
+    }
+  }
+
+  async function diffPage(p: PageRecord) {
+    setLoadingPageId(p.id);
+    try {
+      setDiff(await loadPageDiff(p));
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setLoadingPageId(null);
+    }
+  }
+
+  async function downloadPage(p: PageRecord) {
+    setLoadingPageId(p.id);
+    try {
+      await downloadPageContent(p);
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setLoadingPageId(null);
+    }
+  }
+
+  return (
+    <Section
+      title="Change Log"
+      description="Captured URL snapshots across jobs for this source, showing content-hash deltas and diffs against the previous capture."
+      actions={<ChangeFilterBar filter={changeFilter} onChange={setChangeFilter} />}
+    >
+      {error && !data ? (
+        <ErrorState error={error} retry={reload} />
+      ) : loading && !data ? (
+        <LoadingRows rows={3} />
+      ) : pages.length === 0 ? (
+        <p className="text-sm text-muted-foreground">
+          {changeFilter === "all" ? "No pages captured for this source yet." : "No pages match this filter."}
+        </p>
+      ) : (
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Page</TableHead>
+              <TableHead>Change</TableHead>
+              <TableHead>Hash delta</TableHead>
+              <TableHead>Job</TableHead>
+              <TableHead className="text-right">Size</TableHead>
+              <TableHead>Fetched</TableHead>
+              <TableHead />
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            {pages.map((p) => {
+              const locs = p.locations ?? ["device"];
+              const isBusy = loadingPageId === p.id;
+              return (
+                <TableRow key={p.id}>
+                  <TableCell className="max-w-sm">
+                    <span className="block truncate" title={p.final_url ?? p.url}>
+                      {p.final_url && p.final_url !== p.url ? `${p.url} → ${p.final_url}` : p.url}
+                    </span>
+                  </TableCell>
+                  <TableCell>
+                    <ChangeBadge page={p} />
+                  </TableCell>
+                  <TableCell className="mono text-xs" title={p.content_hash ?? undefined}>
+                    {p.previous_hash && p.changed
+                      ? `${shortHash(p.previous_hash)} → ${p.content_hash ? shortHash(p.content_hash) : "—"}`
+                      : p.content_hash
+                        ? shortHash(p.content_hash)
+                        : "—"}
+                  </TableCell>
+                  <TableCell className="mono text-xs">
+                    <Link to={`/jobs/${p.job_id}`} className="underline underline-offset-4">
+                      {p.job_id.slice(0, 8)}
+                    </Link>
+                  </TableCell>
+                  <TableCell className="text-right tabular-nums">{bytes(p.size_bytes)}</TableCell>
+                  <TableCell title={absolute(p.fetched_at)}>
+                    <Ago value={p.fetched_at} />
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <div className="inline-flex gap-1">
+                      {p.previous_page_id && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={isBusy || locs.length === 0}
+                          onClick={() => diffPage(p)}
+                          title="Diff against previous capture"
+                          aria-label={`Diff ${p.url}`}
+                        >
+                          <GitCompareArrows className="size-3.5" />
+                        </Button>
+                      )}
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={isBusy || locs.length === 0}
+                        onClick={() => viewPage(p)}
+                        title="Preview content"
+                        aria-label={`Preview ${p.url}`}
+                      >
+                        <Eye className="size-3.5" />
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={isBusy || locs.length === 0}
+                        onClick={() => downloadPage(p)}
+                        title="Download content"
+                        aria-label={`Download ${p.url}`}
+                      >
+                        <Download className="size-3.5" />
+                      </Button>
+                    </div>
+                  </TableCell>
+                </TableRow>
+              );
+            })}
+          </TableBody>
+        </Table>
+      )}
+
+      <PagePreviewDialog preview={preview} onClose={() => setPreview(null)} onDownload={downloadPage} />
+      <PageDiffDialog diff={diff} onClose={() => setDiff(null)} onDownload={downloadPage} />
+    </Section>
+  );
+}
+
+function StartJobSection({ source, targets }: { source: Source; targets: StorageTarget[] }) {
   const navigate = useNavigate();
   const [text, setText] = useState("");
   const [paramsText, setParamsText] = useState("");
   const [exportFmt, setExportFmt] = useState<string>("none");
+  const [storageTargetId, setStorageTargetId] = useState<string>("none");
+  const [webhookUrl, setWebhookUrl] = useState("");
+  const [webhookSecret, setWebhookSecret] = useState("");
   const [now, setNow] = useState(true);
   const [problems, setProblems] = useState<string[]>([]);
   const { busy, run } = useAction();
   const urls = text.split("\n").map((l) => l.trim()).filter(Boolean);
   const unique = new Set(urls).size;
+  const activeTargets = targets.filter((t) => !t.archived_at);
+  const targetItems: Record<string, string> = {
+    none: "Server default",
+    ...Object.fromEntries(activeTargets.map((t) => [t.id, `${t.name} (${t.bucket})`])),
+  };
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -749,6 +947,11 @@ function StartJobSection({ source }: { source: Source }) {
           start: now,
           ...(parameters ? { parameters } : {}),
           ...(exportFmt !== "none" ? { on_complete_export_format: exportFmt } : {}),
+          ...(storageTargetId !== "none" ? { on_complete_storage_target_id: storageTargetId } : {}),
+          ...(webhookUrl.trim() ? { on_complete_webhook_url: webhookUrl.trim() } : {}),
+          ...(webhookUrl.trim() && webhookSecret.trim()
+            ? { on_complete_webhook_secret: webhookSecret.trim() }
+            : {}),
         });
       } catch (problem) {
         const fields = fieldProblems(problem);
@@ -788,8 +991,8 @@ function StartJobSection({ source }: { source: Source }) {
             disabled={!source.instruction}
           />
         </div>
-        <div className="flex flex-wrap items-center gap-4">
-          <div className="flex items-center gap-2">
+        <div className="grid gap-3 sm:grid-cols-2">
+          <div className="flex flex-col gap-1.5">
             <Label htmlFor="on-complete-export" className="text-xs text-muted-foreground">
               Auto-export on finish
             </Label>
@@ -799,7 +1002,7 @@ function StartJobSection({ source }: { source: Source }) {
               onValueChange={(v) => v && setExportFmt(v as string)}
               disabled={!source.instruction}
             >
-              <SelectTrigger id="on-complete-export" className="h-8 w-40 text-xs">
+              <SelectTrigger id="on-complete-export" className="h-8 text-xs">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -808,6 +1011,57 @@ function StartJobSection({ source }: { source: Source }) {
                 <SelectItem value="zip">ZIP archive</SelectItem>
               </SelectContent>
             </Select>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="on-complete-target" className="text-xs text-muted-foreground">
+              Export storage target
+            </Label>
+            <Select
+              items={targetItems}
+              value={storageTargetId}
+              onValueChange={(v) => v && setStorageTargetId(v as string)}
+              disabled={!source.instruction}
+            >
+              <SelectTrigger id="on-complete-target" className="h-8 text-xs">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="none">Server default</SelectItem>
+                {activeTargets.map((t) => (
+                  <SelectItem key={t.id} value={t.id}>
+                    {t.name} ({t.bucket})
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="on-complete-webhook" className="text-xs text-muted-foreground">
+              Completion webhook URL (optional)
+            </Label>
+            <Input
+              id="on-complete-webhook"
+              type="url"
+              value={webhookUrl}
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder="https://api.example.com/ingest"
+              className="h-8 text-xs"
+              disabled={!source.instruction}
+            />
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="on-complete-wh-secret" className="text-xs text-muted-foreground">
+              Webhook signing secret (optional)
+            </Label>
+            <Input
+              id="on-complete-wh-secret"
+              type="password"
+              value={webhookSecret}
+              onChange={(e) => setWebhookSecret(e.target.value)}
+              placeholder="whsec_..."
+              className="h-8 text-xs"
+              disabled={!source.instruction || !webhookUrl.trim()}
+            />
           </div>
         </div>
         {problems.map((p) => (

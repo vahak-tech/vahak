@@ -1,9 +1,23 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { download, downloadBlob, toCsv } from "@/lib/download";
-import { AlertTriangle, ArrowLeft, Download, Eye, Pause, Play, Plus, RotateCcw, Square, Trash2, UploadCloud } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Pause, Play, Plus, RotateCcw, Square, Trash2, UploadCloud } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, Figure, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import {
+  ChangeBadge,
+  ChangeFilterBar,
+  PageDiffDialog,
+  PagePreviewDialog,
+  changeQuerySuffix,
+  downloadPageContent,
+  filterPagesByChange,
+  loadPageDiff,
+  loadPagePreview,
+  type ChangeFilter,
+  type PageDiffState,
+  type PagePreviewState,
+} from "@/components/app/page-preview";
 import { StatusBadge } from "@/components/app/status";
 import { CountBar, PaceRibbon } from "@/components/app/visuals";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -572,27 +586,42 @@ function exportPages(jobId: string, pages: PageRecord[], format: "csv" | "json")
 
 function Pages({ jobId }: { jobId: string }) {
   const { busy, run } = useAction();
-  const [preview, setPreview] = useState<{ page: PageRecord; text: string } | null>(null);
+  const [changeFilter, setChangeFilter] = useState<ChangeFilter>("all");
+  const [preview, setPreview] = useState<PagePreviewState | null>(null);
+  const [diff, setDiff] = useState<PageDiffState | null>(null);
   const [loadingPageId, setLoadingPageId] = useState<string | null>(null);
   const [purging, setPurging] = useState(false);
   const [purgeIncludeOffloaded, setPurgeIncludeOffloaded] = useState(false);
   const [purgeForce, setPurgeForce] = useState(false);
 
   const { data, error, loading, reload } = useQuery(
-    `pages:${jobId}`,
-    () => api<{ pages: PageRecord[] }>("GET", `/pages?job_id=${jobId}`),
+    `pages:${jobId}:${changeFilter}`,
+    () => api<{ pages: PageRecord[] }>("GET", `/pages?job_id=${jobId}${changeQuerySuffix(changeFilter)}`),
     { on: (c) => c.type === "job" && c.id === jobId },
+  );
+  const rawPages = data?.pages;
+  const pages = useMemo(
+    () => filterPagesByChange(rawPages ?? [], changeFilter),
+    [rawPages, changeFilter],
   );
   if (error && !data) return <ErrorState error={error} retry={reload} />;
   if (loading && !data) return <LoadingRows rows={3} />;
-  const pages = data?.pages ?? [];
 
   async function viewPage(p: PageRecord) {
     setLoadingPageId(p.id);
     try {
-      const { blob } = await fetchBinary(`/pages/${p.id}/content`);
-      const text = await blob.text();
-      setPreview({ page: p, text });
+      setPreview(await loadPagePreview(p));
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setLoadingPageId(null);
+    }
+  }
+
+  async function diffPage(p: PageRecord) {
+    setLoadingPageId(p.id);
+    try {
+      setDiff(await loadPageDiff(p));
     } catch (problem) {
       toast.fail(errorText(problem));
     } finally {
@@ -603,8 +632,7 @@ function Pages({ jobId }: { jobId: string }) {
   async function downloadPage(p: PageRecord) {
     setLoadingPageId(p.id);
     try {
-      const { blob, filename } = await fetchBinary(`/pages/${p.id}/content?download=true`);
-      downloadBlob(filename ?? `page-${p.id.slice(0, 8)}.bin`, blob);
+      await downloadPageContent(p);
     } catch (problem) {
       toast.fail(errorText(problem));
     } finally {
@@ -630,10 +658,13 @@ function Pages({ jobId }: { jobId: string }) {
   return (
     <>
       <div className="mb-3 flex flex-wrap items-start justify-between gap-3">
-        <p className="max-w-prose text-sm text-muted-foreground">
-          Metadata lives on the server while bytes stay on the Vahan (for live Data Relay) or offload to S3 / server storage.
-        </p>
-        {pages.length > 0 && (
+        <div className="space-y-2">
+          <p className="max-w-prose text-sm text-muted-foreground">
+            Metadata lives on the server while bytes stay on the Vahan (for live Data Relay) or offload to S3 / server storage.
+          </p>
+          <ChangeFilterBar filter={changeFilter} onChange={setChangeFilter} />
+        </div>
+        {(pages.length > 0 || changeFilter !== "all") && (
           <div className="flex flex-wrap gap-2">
             <WriteButton
               variant="outline"
@@ -652,7 +683,10 @@ function Pages({ jobId }: { jobId: string }) {
             <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => exportArchive("zip")}>
               <Download /> Export ZIP
             </WriteButton>
-            <Button variant="outline" size="sm" onClick={() => exportPages(jobId, pages, "csv")}>
+            <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => exportArchive("jsonl")}>
+              <Download /> Export JSONL
+            </WriteButton>
+            <Button variant="outline" size="sm" disabled={pages.length === 0} onClick={() => exportPages(jobId, pages, "csv")}>
               <Download /> Metadata CSV
             </Button>
             <WriteButton variant="outline" size="sm" disabled={busy} onClick={() => setPurging(true)}>
@@ -662,7 +696,9 @@ function Pages({ jobId }: { jobId: string }) {
         )}
       </div>
       {pages.length === 0 ? (
-        <p className="text-sm text-muted-foreground">Nothing fetched yet.</p>
+        <p className="text-sm text-muted-foreground">
+          {changeFilter === "all" ? "Nothing fetched yet." : "No pages match this filter."}
+        </p>
       ) : (
         <Table>
           <TableHeader>
@@ -704,9 +740,7 @@ function Pages({ jobId }: { jobId: string }) {
                   <TableCell className="mono" title={p.content_hash ?? undefined}>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span>{p.content_hash ? shortHash(p.content_hash) : "—"}</span>
-                      {p.changed === true && p.previous_hash && <StatusBadge value="changed" label="Changed" />}
-                      {p.changed === false && <StatusBadge value="unchanged" label="Same" />}
-                      {p.changed === true && !p.previous_hash && <StatusBadge value="ready" label="New" />}
+                      <ChangeBadge page={p} />
                     </div>
                   </TableCell>
                   <TableCell title={absolute(p.fetched_at)}>
@@ -714,12 +748,25 @@ function Pages({ jobId }: { jobId: string }) {
                   </TableCell>
                   <TableCell className="text-right">
                     <div className="inline-flex gap-1">
+                      {p.previous_page_id && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          disabled={isBusy || locs.length === 0}
+                          onClick={() => diffPage(p)}
+                          title="Diff against previous capture"
+                          aria-label={`Diff ${p.url}`}
+                        >
+                          <GitCompareArrows className="size-3.5" />
+                        </Button>
+                      )}
                       <Button
                         size="sm"
                         variant="ghost"
                         disabled={isBusy || locs.length === 0}
                         onClick={() => viewPage(p)}
                         title="Fetch and preview content"
+                        aria-label={`Preview ${p.url}`}
                       >
                         <Eye className="size-3.5" />
                       </Button>
@@ -729,6 +776,7 @@ function Pages({ jobId }: { jobId: string }) {
                         disabled={isBusy || locs.length === 0}
                         onClick={() => downloadPage(p)}
                         title="Download content"
+                        aria-label={`Download ${p.url}`}
                       >
                         <Download className="size-3.5" />
                       </Button>
@@ -741,27 +789,8 @@ function Pages({ jobId }: { jobId: string }) {
         </Table>
       )}
 
-      <Dialog open={preview !== null} onOpenChange={(open) => !open && setPreview(null)}>
-        <DialogContent className="sm:max-w-3xl">
-          <DialogHeader>
-            <DialogTitle className="truncate">{preview?.page.final_url ?? preview?.page.url}</DialogTitle>
-            <DialogDescription>
-              {bytes(preview?.page.size_bytes ?? null)} · {preview?.page.content_hash ? shortHash(preview.page.content_hash) : ""}
-            </DialogDescription>
-          </DialogHeader>
-          <pre className="max-h-[60vh] overflow-auto rounded-md border bg-muted/40 p-3 font-mono text-xs whitespace-pre-wrap">
-            {preview?.text}
-          </pre>
-          <DialogFooter>
-            {preview && (
-              <Button variant="outline" onClick={() => downloadPage(preview.page)}>
-                <Download /> Download
-              </Button>
-            )}
-            <Button onClick={() => setPreview(null)}>Close</Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <PagePreviewDialog preview={preview} onClose={() => setPreview(null)} onDownload={downloadPage} />
+      <PageDiffDialog diff={diff} onClose={() => setDiff(null)} onDownload={downloadPage} />
 
       <Confirm
         open={purging}
