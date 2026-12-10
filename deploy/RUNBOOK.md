@@ -66,8 +66,11 @@ details, so **do not share it while real devices are paired**, or pair only test
 
 ## Backups and restore
 
-`deploy/backup.sh` keeps the last 14 daily archives of the database, the bundles and the session
-secret. To restore: stop `vahak`, unpack the archive into `/var/lib/vahak`, start it.
+For local SQLite (default): `deploy/backup.sh` keeps the last 14 daily archives of `vahak.db`, the bundles and the session secret. To restore: stop `vahak`, unpack the archive into `/var/lib/vahak`, start it.
+
+For external databases (`VAHAK_DATABASE_URL`):
+- **PostgreSQL (`postgresql://user:pass@host:5432/vahak`):** install `vahak[postgres]`, set `VAHAK_DATABASE_SSL_MODE=require` (or `verify-full` with CA trust configured for RDS / Aiven / Neon), tune `VAHAK_DATABASE_POOL_SIZE` / `VAHAK_DATABASE_MAX_OVERFLOW` if needed, run `vahak migrate`, and back up the database with `pg_dump` alongside `/var/lib/vahak/secret.key` and `/var/lib/vahak/bundles`.
+- **Remote SQLite / Turso (`libsql://your-db.turso.io`):** install `vahak[turso]`, set `VAHAK_DATABASE_URL` and `VAHAK_DATABASE_AUTH_TOKEN`, run `vahak migrate`, and rely on Turso snapshots alongside backups of `/var/lib/vahak/secret.key`.
 
 ## Release
 

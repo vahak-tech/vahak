@@ -10,6 +10,9 @@ Requires Python 3.10+.
 
 ```sh
 pip install vahak
+# optional: PostgreSQL backend (psycopg / asyncpg) or Turso / libSQL remote SQLite
+pip install "vahak[postgres]"
+pip install "vahak[turso]"
 # optional: include the worker in the same environment
 pip install "vahak[local-worker]"
 ```
@@ -26,6 +29,18 @@ vahak keys generate
 vahak serve --host 127.0.0.1 --port 8080
 ```
 
+By default Vahak stores state in local SQLite (`${VAHAK_DATA_DIR}/vahak.db`). To use PostgreSQL or remote SQLite (such as Turso/libSQL) instead, set `VAHAK_DATABASE_URL` before running `vahak migrate` and `vahak serve`:
+
+```sh
+# PostgreSQL (requires `pip install "vahak[postgres]"`)
+export VAHAK_DATABASE_URL="postgresql://user:pass@db.example.com:5432/vahak"
+export VAHAK_DATABASE_SSL_MODE="require"
+
+# Turso / libSQL (requires `pip install "vahak[turso]"`)
+export VAHAK_DATABASE_URL="libsql://your-db-org.turso.io"
+export VAHAK_DATABASE_AUTH_TOKEN="your-turso-auth-token"
+```
+
 ## Community vs. Commercial Pro+
 
 - **Community (`$0`, Elastic License 2.0):** Single operator + unlimited `read_only` demo users, unlimited Vahans and runs, device pairing & key rotation, Ed25519 signed bundles, shared politeness/backoff rate limits, follow-up discovery jobs, content-hash change tracking (`New` / `Same` / `Changed`), S3 offload, Data Relay, `.zip`/`.jsonl` exports, and purges.
@@ -33,7 +48,7 @@ vahak serve --host 127.0.0.1 --port 8080
 
 ## Repository Layout
 
-- `src/vahak/`: FastAPI server, async SQLite (`aiosqlite` WAL) models, migrations (`0001`–`0011`), CLI, commercial modules (`src/vahak/commercial/`), and built dashboard SPA
+- `src/vahak/`: FastAPI server, dual-dialect SQLAlchemy (`aiosqlite` / PostgreSQL / remote SQLite) models, migrations (`0001`–`0011`), CLI, commercial modules (`src/vahak/commercial/`), and built dashboard SPA
 - `dashboard/`: Astro + React SPA built into `src/vahak/dashboard/static/`
 - `deploy/`: Caddyfile, systemd units, SQLite backup scripts, and [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)
 - `docs/`: Walkthrough guide in [`docs/demo-script.md`](docs/demo-script.md)
