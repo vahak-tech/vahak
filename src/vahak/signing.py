@@ -73,7 +73,7 @@ async def generate(config: Config, path: Path) -> str:
 
 async def install(config: Config, public_key: str) -> str:
     fingerprint = key_fingerprint(public_key)  # raises on a key of the wrong shape
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.write() as session:
             org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
@@ -85,7 +85,7 @@ async def install(config: Config, public_key: str) -> str:
 
 
 async def show_public(config: Config) -> tuple[str, str] | None:
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.read() as session:
             key = await settings.get(session, settings.PILOT_PUBLIC_KEY)
@@ -193,7 +193,7 @@ async def rotate_key(
         key_fingerprint(new_public_key)
         target_public = new_public_key
 
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.write() as session:
             org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
@@ -222,7 +222,7 @@ async def rotate_key(
 
 
 async def default_org(config: Config) -> UUID:
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.read() as session:
             return UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
@@ -275,7 +275,7 @@ def sign(
 
 
 async def add_bundle(config: Config, name: str, data: bytes, envelope: str) -> dict:
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.write() as session:
             org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))

@@ -22,13 +22,19 @@ class SetupError(RuntimeError):
 
 def migrate(config: Config) -> None:
     config.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    upgrade(config.database_path)
+    target = config.database_url if config.database_url_override else config.database_path
+    upgrade(
+        target,
+        auth_token=config.database_auth_token,
+        ssl_mode=config.database_ssl_mode,
+    )
     ensure_master_key(config.secret_key_path)
-    config.database_path.chmod(0o600)
+    if config.database_url_override is None and config.database_path.exists():
+        config.database_path.chmod(0o600)
 
 
 async def has_org(config: Config) -> bool:
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.read() as session:
             return bool(await session.scalar(select(func.count()).select_from(Org)))
@@ -41,7 +47,7 @@ async def create_instance(
 ) -> UUID:
     """Create the initial organisation and its admin user."""
     password_hash = hash_password(password)
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.write() as session:
             if await session.scalar(select(func.count()).select_from(Org)):
@@ -63,7 +69,7 @@ async def create_instance(
 
 async def add_user(config: Config, email: str, password: str, *, read_only: bool) -> None:
     password_hash = hash_password(password)
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.write() as session:
             org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
@@ -89,7 +95,7 @@ async def add_user(config: Config, email: str, password: str, *, read_only: bool
 async def reset_password(config: Config, email: str, password: str) -> None:
     """Also ends every session of the account."""
     password_hash = hash_password(password)
-    db = Database(config.database_url)
+    db = Database.from_config(config)
     try:
         async with db.write() as session:
             user = await session.scalar(select(User).where(User.email == email.strip().lower()))

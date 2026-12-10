@@ -12,7 +12,7 @@ from vahak import commercial, recipes, setup, signing
 from vahak.auth.passwords import RULE
 from vahak.commercial import mcp, schedules
 from vahak.commercial.keys import LicenseError
-from vahak.config import Config
+from vahak.config import Config, redact_database_url
 from vahak.db import Database
 from vahak.ids import utcnow
 from vahak.models import JobSchedule, ScheduleRun
@@ -54,7 +54,7 @@ def migrate(
     """Create or upgrade the database. On first run, also create the admin."""
     config = Config.from_env()
     setup.migrate(config)
-    typer.echo(f"Database is up to date: {config.database_path}")
+    typer.echo(f"Database is up to date: {redact_database_url(config.database_url)}")
     if setup.run(setup.has_org(config)):
         return
     email = email or typer.prompt("Admin email")
@@ -111,7 +111,7 @@ def trusted_proxies(
             _fail(ValueError(f"{address} is not an address or network."))
 
     async def save() -> None:
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.write() as session:
                 await settings.put(session, settings.TRUSTED_PROXIES, cleaned)
@@ -335,7 +335,7 @@ def license_install(
     config = Config.from_env()
 
     async def _run():
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.write() as session:
                 return await commercial.install_license(session, config, raw)
@@ -363,7 +363,7 @@ def license_status() -> None:
     config = Config.from_env()
 
     async def _run():
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.read() as session:
                 return await commercial.current_entitlements(session, config)
@@ -390,7 +390,7 @@ def license_remove() -> None:
     config = Config.from_env()
 
     async def _run():
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.write() as session:
                 return await commercial.remove_license(session)
@@ -407,7 +407,7 @@ def schedule_list() -> None:
     config = Config.from_env()
 
     async def _run():
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.read() as session:
                 ent = await commercial.current_entitlements(session, config)
@@ -447,7 +447,7 @@ def schedule_runs(schedule_id: str, limit: int = typer.Option(20, min=1, max=100
     sid = UUID(schedule_id)
 
     async def _run():
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.read() as session:
                 ent = await commercial.current_entitlements(session, config)
@@ -489,7 +489,7 @@ def schedule_trigger(schedule_id: str) -> None:
     sid = UUID(schedule_id)
 
     async def _run():
-        db = Database(config.database_url)
+        db = Database.from_config(config)
         try:
             async with db.write() as session:
                 ent = await commercial.current_entitlements(session, config)
