@@ -4,6 +4,7 @@ import base64
 import hashlib
 import io
 import os
+import socketserver
 import subprocess
 import threading
 import time
@@ -131,6 +132,16 @@ class Reply:
     delay: float = 0
 
 
+class _FastHTTPServer(ThreadingHTTPServer):
+    """Skip socket.getfqdn() in server_bind, which stalls on macOS Python 3.13 runners."""
+
+    def server_bind(self) -> None:
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
 class Site:
     def __init__(self) -> None:
         self.routes: dict[str, Reply] = {}
@@ -156,7 +167,7 @@ class Site:
             def log_message(self, *args):
                 pass
 
-        self.server = ThreadingHTTPServer(("0.0.0.0", 0), Handler)
+        self.server = _FastHTTPServer(("0.0.0.0", 0), Handler)
         self.server.daemon_threads = True
         self.server.block_on_close = False
         self.port = self.server.server_address[1]
