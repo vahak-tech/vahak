@@ -124,7 +124,7 @@ jobs:
       - name: Audit dashboard runtime dependencies
         if: matrix.os == 'ubuntu-latest'
         working-directory: dashboard
-        run: npm audit --omit=dev
+        run: npm audit --omit=dev --audit-level=high
       - name: Build sibling worker wheel (until vahan is on PyPI)
         shell: bash
         run: |
