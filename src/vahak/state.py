@@ -23,6 +23,7 @@ class AppState:
     schedule_wake: asyncio.Event = field(default_factory=asyncio.Event)
     s3_transport: Any = None
     alert_transport: Any = None
+    seed_transport: Any = None
 
     def wake_scheduler(self) -> None:
         self.schedule_wake.set()

@@ -1,9 +1,11 @@
 import { useState, type FormEvent } from "react";
-import { AlertTriangle, Check, KeyRound, Trash2, X } from "lucide-react";
+import { AlertTriangle, Check, KeyRound, Terminal, Trash2, X } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
+import { McpSetupDialog } from "@/components/app/mcp-modal";
 import { ErrorState, KeyValues, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { StatusBadge } from "@/components/app/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { api, errorText, type Entitlements } from "@/lib/api";
 import { isType, useQuery } from "@/lib/query";
@@ -30,6 +32,7 @@ export function License() {
   const readOnly = useReadOnly();
   const [token, setToken] = useState("");
   const [removing, setRemoving] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const { busy, run } = useAction();
 
@@ -64,12 +67,16 @@ export function License() {
         title="License"
         description="Community ($0) includes unlimited Vahans, runs, S3 storage, Data Relay, exports, and purges. Pro, Team, and Enterprise unlock commercial capabilities via offline signed keys."
         actions={
-          data?.installed &&
-          !readOnly && (
-            <WriteButton variant="outline" disabled={busy} onClick={() => setRemoving(true)}>
-              <Trash2 /> Remove license
-            </WriteButton>
-          )
+          <div className="flex flex-wrap gap-2">
+            <Button type="button" variant="outline" onClick={() => setMcpOpen(true)}>
+              <Terminal /> MCP setup
+            </Button>
+            {data?.installed && !readOnly && (
+              <WriteButton variant="outline" disabled={busy} onClick={() => setRemoving(true)}>
+                <Trash2 /> Remove license
+              </WriteButton>
+            )}
+          </div>
         }
       />
 
@@ -175,6 +182,8 @@ export function License() {
           </Section>
         </>
       )}
+
+      <McpSetupDialog open={mcpOpen} onOpenChange={setMcpOpen} />
 
       <Confirm
         open={removing}

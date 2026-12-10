@@ -117,6 +117,40 @@ async def _finish(session: AsyncSession, job: Job, status: str) -> None:
         await schedules.on_job_finished(session, job, status)
 
 
+def _resolve_child_sinks(
+    parent: Job,
+    *,
+    export_format: str | None = None,
+    storage_target_id: UUID | None = None,
+    webhook_url: str | None = None,
+    webhook_secret_ciphertext: str | None = None,
+    base: Job | None = None,
+) -> tuple[str | None, UUID | None, str | None, str | None]:
+    """Inherit parent completion sinks onto discovery follow-ups unless overridden."""
+    base_fmt = base.on_complete_export_format if base is not None else None
+    base_target = base.on_complete_storage_target_id if base is not None else None
+    fmt = (
+        export_format
+        if export_format is not None
+        else (base_fmt or parent.on_complete_export_format)
+    )
+    target_id = (
+        storage_target_id
+        if storage_target_id is not None
+        else (base_target or parent.on_complete_storage_target_id)
+    )
+    if webhook_url is not None:
+        wh_url = webhook_url
+        wh_secret = webhook_secret_ciphertext
+    elif base is not None and base.on_complete_webhook_url is not None:
+        wh_url = base.on_complete_webhook_url
+        wh_secret = webhook_secret_ciphertext or base.on_complete_webhook_secret_ciphertext
+    else:
+        wh_url = parent.on_complete_webhook_url
+        wh_secret = webhook_secret_ciphertext or parent.on_complete_webhook_secret_ciphertext
+    return fmt, target_id, wh_url, wh_secret
+
+
 def _effective_instruction(
     instruction: dict | None, parameters: dict | None
 ) -> tuple[dict | None, dict]:
@@ -147,8 +181,10 @@ async def create(
     source = await get_owned(session, Source, org_id, source_id)
     if source.archived_at:
         raise ApiError(ErrorCode.conflict, "The source is archived.")
+    parent_job: Job | None = None
     if parent_job_id is not None:
         parent = await get_owned(session, Job, org_id, parent_job_id)
+        parent_job = parent
         if parent.source_id != source_id:
             raise ApiError(
                 ErrorCode.conflict,
@@ -167,6 +203,19 @@ async def create(
                 eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
                 existing.instruction = eff_instr
                 existing.parameters = eff_params
+            (
+                existing.on_complete_export_format,
+                existing.on_complete_storage_target_id,
+                existing.on_complete_webhook_url,
+                existing.on_complete_webhook_secret_ciphertext,
+            ) = _resolve_child_sinks(
+                parent,
+                export_format=on_complete_export_format,
+                storage_target_id=on_complete_storage_target_id,
+                webhook_url=on_complete_webhook_url,
+                webhook_secret_ciphertext=on_complete_webhook_secret_ciphertext,
+                base=existing,
+            )
             cleaned = clean_urls(urls) if urls else []
             if cleaned:
                 await add_targets(session, existing, cleaned)
@@ -179,6 +228,19 @@ async def create(
         raise ApiError(ErrorCode.invalid_request, "Give at least one endpoint URL.")
     urls = clean_urls(urls) if urls else []
     eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
+    if parent_job is not None:
+        (
+            on_complete_export_format,
+            on_complete_storage_target_id,
+            on_complete_webhook_url,
+            on_complete_webhook_secret_ciphertext,
+        ) = _resolve_child_sinks(
+            parent_job,
+            export_format=on_complete_export_format,
+            storage_target_id=on_complete_storage_target_id,
+            webhook_url=on_complete_webhook_url,
+            webhook_secret_ciphertext=on_complete_webhook_secret_ciphertext,
+        )
     # The instruction is a bundle reference, copied from the source's default with job overrides.
     job = Job(
         org_id=org_id,
@@ -260,6 +322,7 @@ async def add_extracted_targets(
         owned(Job, parent.org_id).where(Job.parent_job_id == parent.id)
     )
     if follow_up is None:
+        fmt, target_id, wh_url, wh_secret = _resolve_child_sinks(parent)
         follow_up = Job(
             org_id=parent.org_id,
             source_id=parent.source_id,
@@ -269,6 +332,10 @@ async def add_extracted_targets(
             bundle_id=parent.bundle_id,
             start_mode=StartMode.after_endpoints.value,
             status=JobStatus.prepared.value,
+            on_complete_export_format=fmt,
+            on_complete_storage_target_id=target_id,
+            on_complete_webhook_url=wh_url,
+            on_complete_webhook_secret_ciphertext=wh_secret,
         )
         session.add(follow_up)
         await session.flush()

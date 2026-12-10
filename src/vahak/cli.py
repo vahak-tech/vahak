@@ -8,7 +8,7 @@ from uuid import UUID
 import typer
 from sqlalchemy import select
 
-from vahak import commercial, setup, signing
+from vahak import commercial, recipes, setup, signing
 from vahak.auth.passwords import RULE
 from vahak.commercial import mcp, schedules
 from vahak.commercial.keys import LicenseError
@@ -228,6 +228,39 @@ def keys_rotate(
     except (signing.SigningError, ValueError) as problem:
         _fail(problem)
     typer.echo(f"Rotated. New fingerprint: {fingerprint} (queued for {queued} device(s))")
+
+
+@bundle_app.command("init")
+def bundle_init(
+    template: str = typer.Argument(
+        None,
+        help="Starter recipe slug (omit or pass --list to see available templates).",
+    ),
+    out: Path | None = typer.Option(
+        None, "--out", help="Output folder (defaults to ./<template>)."
+    ),
+    list_templates: bool = typer.Option(
+        False, "--list", help="List available starter bundle recipes and exit."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Overwrite files if target directory is not empty."
+    ),
+) -> None:
+    """Scaffold a starter bundle (`manifest.json`, `script.py`, `README.md`) from a recipe."""
+    if list_templates or template is None:
+        for rec in recipes.list_recipes():
+            typer.echo(f"{rec.id:<20} [{rec.runtime}]  {rec.title} — {rec.summary}")
+        if template is None and not list_templates:
+            raise typer.Exit(0)
+        return
+    target = out or Path(template)
+    try:
+        created = recipes.init_recipe_dir(template, target, force=force)
+    except ValueError as problem:
+        _fail(problem)
+        return
+    typer.echo(f"Initialized '{template}' bundle in {created}")
+    typer.echo(f"Next: vahak bundle sign {created}")
 
 
 @bundle_app.command("sign")

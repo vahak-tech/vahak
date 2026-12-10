@@ -4,6 +4,21 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-10
+
+Onboarding, seed discovery, starter templates, MCP setup guidance, and discovery-job sink inheritance (`vahak-protocol` `2.0`, zero schema migrations).
+
+### Added — Backend & CLI
+- **Parent→child completion sink inheritance (`vahak.services.jobs`, `vahak.services.sinks`):** Discovery follow-up jobs (auto-created via `extracted_endpoints`, adopted, or created explicitly with `parent_job_id`) inherit `on_complete_export_format`, `on_complete_storage_target_id`, `on_complete_webhook_url`, and signing secret from their parent unless explicitly overridden, and `job_sink` webhook payloads now include `parent_job_id`.
+- **Starter bundle recipes & CLI scaffold (`vahak.recipes`, `vahak bundle init`):** Added `vahak bundle init <template> [--list] [--out] [--force]` with five `vahan 0.1.0`-compatible recipes (`static-html`, `json-api`, `browser-render`, `discovery-crawler`, `rss-feed`) plus `GET /api/bundles/recipes`.
+- **SSRF-safe Seed Importer (`vahak.services.seeds`, `POST /api/seeds/discover`):** Added XML parsing and safe HTTP discovery for `<urlset>` sitemaps, `<sitemapindex>` recursion, RSS 2.0 feeds, and Atom feeds.
+
+### Added — Dashboard SPA (`dashboard/` → `src/vahak/dashboard/static/`)
+- **Sitemap / RSS Seed Importer dialog:** Added URL/XML seed scanning and selection inside `StartJobSection` and `ScheduleFormDialog`.
+- **Starter Recipes Gallery (`/bundles`):** Added recipe cards, `vahak bundle init` copy commands, code inspector, and file download buttons.
+- **MCP Setup Modal (`/license`):** Added `Connect Vahak MCP Server` modal generating ready-to-paste `claude_desktop_config.json` and Cursor `~/.cursor/mcp.json` configurations for `vahak mcp`.
+- **Guided "New Pipeline" Wizard (`/sources`):** Added multi-step wizard chaining Source creation → Bundle/Recipe → Seed URLs & Job/Schedule cadence → Completion Sinks & Alerts.
+
 ## [0.1.1] - 2026-12-10
 
 UI polish & observability improvements built cleanly over `0.1.0` endpoints (`vahak-protocol` `2.0`, zero schema migrations).

@@ -1,8 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { Link } from "react-router";
-import { History, KeyRound, Pencil, Play, Trash2 } from "lucide-react";
+import { History, KeyRound, Pencil, Play, Rss, Trash2 } from "lucide-react";
 import { Ago, useAction } from "@/components/app/helpers";
 import { ErrorState, LoadingRows } from "@/components/app/page";
+import { mergeUrlLines, SeedImporterDialog } from "@/components/app/seed-importer";
 import { StatusBadge } from "@/components/app/status";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -269,6 +270,7 @@ export function ScheduleFormDialog({
   const [storageTargetId, setStorageTargetId] = useState("none");
   const [webhookUrl, setWebhookUrl] = useState("");
   const [webhookSecret, setWebhookSecret] = useState("");
+  const [importingSeeds, setImportingSeeds] = useState(false);
   const [preview, setPreview] = useState<SchedulePreviewSlot[] | null>(null);
   const [previewErr, setPreviewErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -698,9 +700,19 @@ export function ScheduleFormDialog({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="sched-urls">
-              URLs (one per line; supports {"{{local_date}}"}, {"{{scheduled_for}}"}, {"{{run_number}}"})
-            </Label>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <Label htmlFor="sched-urls">
+                URLs (one per line; supports {"{{local_date}}"}, {"{{scheduled_for}}"}, {"{{run_number}}"})
+              </Label>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => setImportingSeeds(true)}
+              >
+                <Rss className="size-3.5" /> Import sitemap / RSS
+              </Button>
+            </div>
             <Textarea
               id="sched-urls"
               value={urlsText}
@@ -796,6 +808,16 @@ export function ScheduleFormDialog({
           </DialogFooter>
         </form>
       </DialogContent>
+      <SeedImporterDialog
+        open={importingSeeds}
+        onOpenChange={setImportingSeeds}
+        defaultFeedUrl={
+          sources.find((s) => s.id === sourceId)?.base_url
+            ? `${sources.find((s) => s.id === sourceId)!.base_url.replace(/\/$/, "")}/sitemap.xml`
+            : ""
+        }
+        onImport={(urls) => setUrlsText((prev) => mergeUrlLines(prev, urls))}
+      />
     </Dialog>
   );
 }
