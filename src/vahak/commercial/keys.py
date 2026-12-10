@@ -6,15 +6,18 @@ import base64
 import json
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 from pydantic import ValidationError
 
 from vahak.commercial.models import LicenseClaims
 
 TOKEN_PREFIX = "vhk_lic_"
 # Embedded Vahak Vendor Ed25519 public key (raw 32 bytes, base64-encoded).
-# Not configurable via environment variables. Replace with your release public key before shipping.
-VENDOR_PUBLIC_KEY = "EgOcK087BhGx9RX/vX9Btq3BLpuZh47rh5oVc7BuNfA="
+# Derived from ssh-ed25519 production key; never configurable via environment variables.
+VENDOR_PUBLIC_KEY = "BG0BU2munnU3Gp1WDd1ufhs5ETc9H4AXIucCnzoVmoE="
 
 
 class LicenseError(ValueError):
