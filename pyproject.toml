@@ -46,7 +46,7 @@ Changelog = "https://github.com/vahak-tech/vahak/blob/main/CHANGELOG.md"
 Issues = "https://github.com/vahak-tech/vahak/issues"
 
 [project.optional-dependencies]
-local-worker = ["vahan>=0.1,<0.2"]
+local-worker = ["vahan>=0.3,<0.4"]
 postgres = ["psycopg[binary]>=3.1.18", "asyncpg>=0.29.0"]
 turso = ["sqlalchemy-libsql>=0.2.0; sys_platform != 'win32'"]
 remote-sqlite = ["sqlalchemy-libsql>=0.2.0; sys_platform != 'win32'"]

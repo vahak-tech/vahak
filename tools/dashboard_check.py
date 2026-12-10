@@ -21,6 +21,13 @@ from playwright.sync_api import expect, sync_playwright
 WIDTHS = (390, 1280)
 
 
+def _click_nav(page, name: str) -> None:
+    menu = page.get_by_role("button", name="Open the menu")
+    if menu.is_visible():
+        menu.click()
+    page.get_by_role("link", name=name, exact=True).click()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("url")
@@ -49,13 +56,14 @@ def main() -> int:
             page.get_by_label("Email").fill(args.email)
             page.get_by_label("Password").fill(password)
             page.get_by_role("button", name="Sign in").click()
+            expect(page.locator("#main")).to_be_visible()
             screens = {
                 "Bundles": ["quotes", "hostile"],
                 "Sources": ["quotes v1", "hostile v1"],
                 "Events": [re.compile(r"bundle added", re.I)],
             }
             for screen, texts in screens.items():
-                page.get_by_role("link", name=screen, exact=True).click()
+                _click_nav(page, screen)
                 for text in texts:
                     expect(page.get_by_text(text).first).to_be_visible()
                 spill = page.evaluate(
@@ -63,7 +71,7 @@ def main() -> int:
                 )
                 if spill > 0:
                     problems.append(f"{screen} at {width}px scrolls sideways by {spill}px")
-            page.get_by_role("link", name="Jobs", exact=True).click()
+            _click_nav(page, "Jobs")
             page.get_by_text("3 of 3").wait_for()
             page.locator("tbody tr", has_text="3 of 3").get_by_role("link").first.click()
             page.get_by_role("tab", name=re.compile(r"^Requests")).click()
