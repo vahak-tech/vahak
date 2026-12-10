@@ -53,7 +53,7 @@ remote-sqlite = ["sqlalchemy-libsql>=0.2.0; sys_platform != 'win32'"]
 
 [dependency-groups]
 dev = [
-    "vahan>=0.1,<0.2",
+    "vahan>=0.3,<0.4",
     "pytest>=8.0",
     "pytest-asyncio>=0.23",
     "ruff>=0.5",
