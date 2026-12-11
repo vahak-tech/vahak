@@ -3,6 +3,20 @@
 Nothing here has been run on a public server yet. Do the steps in order, and do not publish
 or announce anything until the checks at the end pass.
 
+## Automated Linux Installer (`deploy/install.sh`)
+
+On Ubuntu/Debian or Fedora/RHEL VMs, you can run the interactive, idempotent installer instead of running each manual step below:
+
+```sh
+sudo bash deploy/install.sh
+# or non-interactive via env overrides:
+sudo VAHAK_DEPLOY_MODE=docker VAHAK_DOMAIN=demo.vahak.tech VAHAK_DB_MODE=sqlite \
+  VAHAK_ADMIN_EMAIL=admin@example.org VAHAK_ADMIN_PASSWORD='a long one' \
+  bash deploy/install.sh --non-interactive
+```
+
+The installer walks through deployment mode (`docker` Compose or native `systemd`), domain & optional `/etc/caddy/Caddyfile` HTTPS configuration, database backend (`sqlite`, managed/external `postgres`, bundled Docker `postgres`, or `turso`), admin setup, optional read-only `--demo` / `--lock-pairing` configuration, and optional `pilot.key` generation without storing plaintext passwords permanently in systemd units or `.env`.
+
 ## 1. The machine
 
 A small Linux VM with a public IP and a DNS name. Install Python 3.10+, `uv`, and Caddy.

@@ -53,6 +53,16 @@ docker compose up -d --build
 
 To run with the bundled PostgreSQL service, set `VAHAK_DATABASE_URL=postgresql://vahak:vahak@postgres:5432/vahak` and `VAHAK_DATABASE_SSL_MODE=disable` in `.env`, then run `docker compose --profile postgres up -d --build`.
 
+## Linux Production Installer
+
+For Ubuntu/Debian/RHEL servers with Caddy TLS, choose between Docker Compose and native `systemd` using [`deploy/install.sh`](deploy/install.sh):
+
+```sh
+sudo bash deploy/install.sh
+```
+
+See [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) for `--non-interactive` environment overrides, database options, demo mode flags, and post-install verification steps.
+
 ## Public Read-Only Demo Mode
 
 To host a public read-only demo instance alongside live paired Vahans:
@@ -73,7 +83,7 @@ vahak serve --host 127.0.0.1 --port 8080 --demo --lock-pairing --demo-email demo
 
 - `src/vahak/`: FastAPI server, dual-dialect SQLAlchemy (`aiosqlite` / PostgreSQL / remote SQLite) models, migrations (`0001`–`0012`), CLI, commercial modules (`src/vahak/commercial/`), and built dashboard SPA
 - `dashboard/`: Astro + React SPA built into `src/vahak/dashboard/static/`
-- `deploy/`: Caddyfile, systemd units, SQLite backup scripts, and [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)
+- `deploy/`: [`install.sh`](deploy/install.sh), Caddyfile, systemd units, SQLite backup scripts, and [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)
 - [`Dockerfile`](Dockerfile) / [`docker-compose.yml`](docker-compose.yml) / [`.env.example`](.env.example): Coordinator container image and Compose stack (SQLite default + optional `postgres` profile)
 - `docs/`: Walkthrough guide in [`docs/demo-script.md`](docs/demo-script.md)
 - `tests/server/`: Server API & licensing/scheduling tests (run standalone without `vahan`)
