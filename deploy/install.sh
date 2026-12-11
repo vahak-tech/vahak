@@ -14,7 +14,8 @@ if [[ ! -f "${REPO_ROOT}/pyproject.toml" ]]; then
 fi
 
 NON_INTERACTIVE=0
-NODE_VERSION="v22.14.0"
+NODE_VERSION="v24.11.1"
+MIN_NODE_VERSION="22.23.4"
 
 usage() {
   cat <<'EOF'
@@ -185,13 +186,17 @@ ensure_dashboard_built() {
     die "Prebuilt dashboard assets missing at ${static_index} and ${repo_dir}/dashboard was not found."
 
   info "Building dashboard static assets..."
-  local node_major=0
+  local need_node=1
   if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
-    node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    local current_node=""
+    current_node="$(node -p 'process.versions.node' 2>/dev/null || true)"
+    if [[ -n "${current_node}" && "$(printf '%s\n%s\n' "${MIN_NODE_VERSION}" "${current_node}" | sort -V | head -n1)" == "${MIN_NODE_VERSION}" ]]; then
+      need_node=0
+    fi
   fi
 
   local tmp_node=""
-  if [[ "${node_major}" -lt 22 ]]; then
+  if [[ "${need_node}" -eq 1 ]]; then
     local arch=""
     case "$(uname -m)" in
       x86_64|amd64) arch="x64" ;;
@@ -514,6 +519,7 @@ else
   info "Installing ${PKG_SPEC} into /opt/vahak..."
   uv venv --clear --python "$(command -v python3)" /opt/vahak
   uv pip install --python /opt/vahak/bin/python "${PKG_SPEC}"
+  ln -sf /opt/vahak/bin/vahak /usr/local/bin/vahak
 
   info "Writing 0600 /etc/vahak/vahak.env (without plaintext passwords)..."
   (
