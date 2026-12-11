@@ -42,16 +42,34 @@ async def _me(request: Request, user: User, token: str) -> dict:
     }
 
 
+async def _resolve_demo_user(session, config) -> User | None:
+    if not config.demo_mode:
+        return None
+    email = (config.demo_login_email or "").strip().lower()
+    if email:
+        user = await session.scalar(select(User).where(User.email == email))
+        if user and not user.disabled_at and user.read_only:
+            return user
+        return None
+    users = list(
+        await session.scalars(
+            select(User)
+            .where(User.read_only.is_(True), User.disabled_at.is_(None))
+            .order_by(User.created_at, User.id)
+            .limit(1)
+        )
+    )
+    return users[0] if users else None
+
+
 @router.get("/auth/mode")
 async def auth_mode(request: Request):
     state = app_state(request)
-    email = (state.config.demo_login_email or "").strip().lower()
-    demo_enabled = False
-    if email:
-        async with state.db.read() as session:
-            user = await session.scalar(select(User).where(User.email == email))
-            demo_enabled = bool(user and not user.disabled_at and user.read_only)
-    return {"demo_enabled": demo_enabled}
+    if not state.config.demo_mode:
+        return {"demo_enabled": False}
+    async with state.db.read() as session:
+        user = await _resolve_demo_user(session, state.config)
+    return {"demo_enabled": user is not None}
 
 
 @router.post("/auth/demo-login")
@@ -64,13 +82,12 @@ async def demo_login(request: Request, response: Response):
     if wait:
         raise too_many(wait)
     state.limits.login_ip.add(ip_key)
-    email = (state.config.demo_login_email or "").strip().lower()
-    if not email:
+    if not state.config.demo_mode:
         raise ApiError("demo_disabled", "Demo login is not enabled on this server.", status=403)
     async with state.db.read() as session:
-        user = await session.scalar(select(User).where(User.email == email))
-    if not user or user.disabled_at or not user.read_only:
-        raise ApiError("demo_disabled", "Demo login is not available for that account.", status=403)
+        user = await _resolve_demo_user(session, state.config)
+    if not user:
+        raise ApiError("demo_disabled", "Demo login is not available on this server.", status=403)
     async with state.db.write() as session:
         token = sessions.create(session, user, ip, request.headers.get("user-agent", ""))
         trail.record(

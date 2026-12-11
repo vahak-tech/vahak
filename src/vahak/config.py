@@ -94,7 +94,9 @@ class Config:
     database_pool_size: int = 5
     database_max_overflow: int = 10
     database_ssl_mode: str | None = None
-    # Optional 1-click read-only demo login and documentation CTA target.
+    # Public demo controls and documentation CTA target.
+    demo_mode: bool = False
+    lock_pairing: bool = False
     demo_login_email: str | None = None
     docs_url: str = "https://vahak.tech/docs"
     # Overridable only in Python (tests), never via environment variables.
@@ -147,6 +149,12 @@ class Config:
         ssl_mode = os.environ.get("VAHAK_DATABASE_SSL_MODE", "").strip() or None
         pool_size = int(os.environ.get("VAHAK_DATABASE_POOL_SIZE", "5"))
         max_overflow = int(os.environ.get("VAHAK_DATABASE_MAX_OVERFLOW", "10"))
+        demo_mode = os.environ.get("VAHAK_DEMO", "").strip().lower() in ("1", "true", "yes")
+        lock_pairing = os.environ.get("VAHAK_LOCK_PAIRING", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
         demo_login_email = os.environ.get("VAHAK_DEMO_LOGIN_EMAIL", "").strip().lower() or None
         docs_url = os.environ.get("VAHAK_DOCS_URL", "").strip() or "https://vahak.tech/docs"
         return cls(
@@ -158,6 +166,8 @@ class Config:
             database_pool_size=max(1, pool_size),
             database_max_overflow=max(0, max_overflow),
             database_ssl_mode=ssl_mode,
+            demo_mode=demo_mode,
+            lock_pairing=lock_pairing,
             demo_login_email=demo_login_email,
             docs_url=docs_url,
         )

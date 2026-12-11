@@ -327,11 +327,11 @@ async def rotate_code(code_id: UUID, request: Request, who: Admin = Who):
 
 @router.get("/pairing-requests")
 async def list_requests(request: Request, who: Admin = Who):
+    if who.user.read_only:
+        return {"requests": []}
     async with app_state(request).db.read() as session:
         waiting = await pairing.awaiting_approval(session, who.org_id)
-        return {
-            "requests": [views.pairing_request(d, read_only=who.user.read_only) for d in waiting]
-        }
+        return {"requests": [views.pairing_request(d) for d in waiting]}
 
 
 @router.post("/pairing-requests/{request_id}/approve", status_code=201)
