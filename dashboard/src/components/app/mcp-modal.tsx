@@ -25,6 +25,8 @@ const MCP_TOOLS = [
   "create_job",
   "list_pages",
   "get_page_content",
+  "get_page_diff",
+  "search_pages",
   "list_schedules",
   "create_schedule",
   "trigger_schedule",
@@ -42,6 +44,7 @@ export function McpSetupDialog({
 }) {
   const { me } = useSession();
   const licensed = Boolean(me.entitlements?.features.mcp_server);
+  const readOnly = Boolean(me.user.read_only);
   const [client, setClient] = useState<"claude" | "cursor">("claude");
   const [dataDir, setDataDir] = useState("./vahak-data");
   const [includeOrg, setIncludeOrg] = useState(false);
@@ -70,6 +73,16 @@ export function McpSetupDialog({
             <code>vahak mcp</code> (stdio) or <code>POST /api/mcp</code>.
           </DialogDescription>
         </DialogHeader>
+
+        {readOnly && (
+          <Alert variant="warn">
+            <AlertTitle>Read-only demo mode</AlertTitle>
+            <AlertDescription>
+              <code>vahak mcp</code> / <code>POST /api/mcp</code> runs against your own self-hosted
+              Pro+ server, and HTTP <code>/api/mcp</code> is disabled in read-only demo mode.
+            </AlertDescription>
+          </Alert>
+        )}
 
         {!licensed && (
           <Alert variant="warn">

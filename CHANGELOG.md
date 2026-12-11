@@ -18,6 +18,7 @@ Public read-only demo hardening, server-wide pairing lockdown, and packaging pin
 - **Opt-In 1-Click Demo Login & Header CTA (`api.auth`, `dashboard/`):**
   - Added `GET /api/auth/mode` (`{"demo_enabled": bool}`) and `POST /api/auth/demo-login` (active only when `demo_mode` is `True` and a valid `read_only` demo account exists, with Origin check and IP rate-limiting) plus `docs_url` in `GET /api/me`.
   - Added `"Try Live Read-Only Demo"` button on `/login` and top-right `Demo · Read-only` badge + `Get Vahak` CTA button next to `<LiveIndicator />` in the dashboard shell.
+  - Updated `McpSetupDialog` to display all 14 MCP tools (adding `get_page_diff` and `search_pages`) and warn `read_only` demo users that HTTP `/api/mcp` is disabled in demo mode.
 
 ### Changed
 - Updated `local-worker` optional dependency pin in `pyproject.toml` to `vahan>=0.3,<0.4` (matching `dev`).
