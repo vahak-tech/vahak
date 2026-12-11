@@ -38,6 +38,7 @@ Environment overrides (also used in --non-interactive mode):
   VAHAK_ADMIN_EMAIL         Initial admin email (required on first setup)
   VAHAK_ADMIN_PASSWORD      Initial admin password (required on first setup)
   VAHAK_GENERATE_PILOT_KEY  1 | 0 (default: 0)
+  VAHAK_WIPE_EXISTING       1 | 0 (default: 0; wipe /opt/vahak if already present)
 EOF
 }
 
@@ -502,7 +503,7 @@ else
   if ! id vahak >/dev/null 2>&1; then
     useradd --system --home /var/lib/vahak --create-home --shell /usr/sbin/nologin vahak
   fi
-  mkdir -p /var/lib/vahak /opt/vahak /opt/vahak/deploy /etc/vahak
+  mkdir -p /var/lib/vahak /etc/vahak
   chown -R vahak:vahak /var/lib/vahak
 
   if ! command -v uv >/dev/null 2>&1; then
@@ -516,9 +517,29 @@ else
     PKG_SPEC="${REPO_ROOT}[postgres,turso]"
   fi
 
+  VAHAK_WIPE_EXISTING="${VAHAK_WIPE_EXISTING:-}"
+  create_venv=1
+  if [[ -d /opt/vahak && -n "$(ls -A /opt/vahak 2>/dev/null || true)" ]]; then
+    prompt_yes_no VAHAK_WIPE_EXISTING \
+      "Existing installation found in /opt/vahak. Wipe existing environment and reinstall? (keeps /var/lib/vahak data)" \
+      "n"
+    if [[ "${VAHAK_WIPE_EXISTING}" -eq 1 ]]; then
+      info "Stopping service (if running) and wiping /opt/vahak..."
+      systemctl stop vahak >/dev/null 2>&1 || true
+      rm -rf /opt/vahak
+    elif [[ -f /opt/vahak/pyvenv.cfg && -x /opt/vahak/bin/python ]]; then
+      create_venv=0
+    else
+      die "/opt/vahak already exists and is not a valid virtual environment. Re-run and choose to wipe /opt/vahak, or remove /opt/vahak manually."
+    fi
+  fi
+
   info "Installing ${PKG_SPEC} into /opt/vahak..."
-  uv venv --clear --python "$(command -v python3)" /opt/vahak
-  uv pip install --python /opt/vahak/bin/python "${PKG_SPEC}"
+  if [[ "${create_venv}" -eq 1 ]]; then
+    mkdir -p /opt/vahak
+    uv venv --python "$(command -v python3)" /opt/vahak
+  fi
+  uv pip install --upgrade --python /opt/vahak/bin/python "${PKG_SPEC}"
   ln -sf /opt/vahak/bin/vahak /usr/local/bin/vahak
 
   info "Writing 0600 /etc/vahak/vahak.env (without plaintext passwords)..."
@@ -617,7 +638,7 @@ EOF
   rm -f "${SERVICE_TMP}"
 
   if [[ "${VAHAK_DB_MODE}" == "sqlite" && -n "${REPO_ROOT}" ]]; then
-    mkdir -p /var/backups/vahak
+    mkdir -p /opt/vahak/deploy /var/backups/vahak
     chown vahak:vahak /var/backups/vahak
     install -m 0755 "${REPO_ROOT}/deploy/backup.sh" /opt/vahak/deploy/backup.sh
     install -m 0644 "${REPO_ROOT}/deploy/vahak-backup.service" /etc/systemd/system/vahak-backup.service
