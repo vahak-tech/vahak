@@ -1,0 +1,41 @@
+services:
+  vahak:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    volumes:
+      - vahak_data:/data
+    environment:
+      VAHAK_DATA_DIR: /data
+      VAHAK_ADMIN_EMAIL: ${VAHAK_ADMIN_EMAIL:-}
+      VAHAK_ADMIN_PASSWORD: ${VAHAK_ADMIN_PASSWORD:-}
+      VAHAK_PUBLIC_URL: ${VAHAK_PUBLIC_URL:-}
+      VAHAK_ALLOW_INSECURE_COOKIES: ${VAHAK_ALLOW_INSECURE_COOKIES:-}
+      VAHAK_DATABASE_URL: ${VAHAK_DATABASE_URL:-}
+      VAHAK_DATABASE_AUTH_TOKEN: ${VAHAK_DATABASE_AUTH_TOKEN:-}
+      VAHAK_DATABASE_SSL_MODE: ${VAHAK_DATABASE_SSL_MODE:-}
+      VAHAK_DEMO: ${VAHAK_DEMO:-}
+      VAHAK_LOCK_PAIRING: ${VAHAK_LOCK_PAIRING:-}
+      VAHAK_DEMO_LOGIN_EMAIL: ${VAHAK_DEMO_LOGIN_EMAIL:-}
+      VAHAK_DOCS_URL: ${VAHAK_DOCS_URL:-}
+
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-vahak}
+      POSTGRES_USER: ${POSTGRES_USER:-vahak}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vahak}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-vahak} -d $${POSTGRES_DB:-vahak}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  vahak_data:
+  postgres_data:

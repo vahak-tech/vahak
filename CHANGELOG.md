@@ -4,6 +4,18 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.2] - 2026-12-11
+
+Coordinator Docker deployment packaging and documentation updates (`vahak-protocol` `2.0`–`2.1`).
+
+### Added
+- **Docker & Compose Deployment (`Dockerfile`, `.dockerignore`, `docker-compose.yml`, `.env.example`):**
+  - Added a `python:3.12-slim` non-root `Dockerfile` installing `vahak[postgres,turso]` with prebuilt dashboard static assets, `VAHAK_DATA_DIR=/data` persistence, `/healthz` healthcheck, and entrypoint running `vahak migrate` before `exec vahak serve --host 0.0.0.0 --port 8000`.
+  - Added `docker-compose.yml` with default SQLite persistence on `/data` plus an optional `postgres` profile (`postgres:16-alpine` with healthcheck), alongside `.env.example` documenting all coordinator, database, and demo environment variables.
+
+### Changed
+- **Documentation (`README.md`):** Updated pipeline copy (`"web page payloads"`), listed `.csv` exports under Community features, updated migration range to `0001`–`0012`, and added a **Docker Quick Start** guide.
+
 ## [0.3.1] - 2026-12-11
 
 Public read-only demo hardening, server-wide pairing lockdown, and packaging pin alignment (`vahak-protocol` `2.0`–`2.1`).

@@ -2,7 +2,7 @@
 
 Vahak is a lightweight, **polite-by-design** fleet control plane for recurring web data pipelines. The server (`vahak`) dispatches one granted page at a time to worker nodes ([`vahan`](https://github.com/vahak-tech/vahan)) running on your machines inside locked Podman containers.
 
-Vahak honours `robots.txt`, coordinates shared rate limits across your egress IPs and domains, tracks content-hash deltas, and keeps scraped page payloads on the Vahan that fetched them (with optional S3 offload and on-demand Data Relay streaming).
+Vahak honours `robots.txt`, coordinates shared rate limits across your egress IPs and domains, tracks content-hash deltas, and keeps web page payloads on the Vahan that fetched them (with optional S3 offload and on-demand Data Relay streaming).
 
 ## Installation
 
@@ -41,6 +41,18 @@ export VAHAK_DATABASE_URL="libsql://your-db-org.turso.io"
 export VAHAK_DATABASE_AUTH_TOKEN="your-turso-auth-token"
 ```
 
+## Docker Quick Start
+
+Run the coordinator server in Docker (`vahan` workers stay installed on your host machines to manage Podman sandboxes):
+
+```sh
+cd dashboard && npm ci && npm run build && cd ..
+cp .env.example .env   # set VAHAK_ADMIN_EMAIL & VAHAK_ADMIN_PASSWORD
+docker compose up -d --build
+```
+
+To run with the bundled PostgreSQL service, set `VAHAK_DATABASE_URL=postgresql://vahak:vahak@postgres:5432/vahak` and `VAHAK_DATABASE_SSL_MODE=disable` in `.env`, then run `docker compose --profile postgres up -d --build`.
+
 ## Public Read-Only Demo Mode
 
 To host a public read-only demo instance alongside live paired Vahans:
@@ -54,14 +66,15 @@ vahak serve --host 127.0.0.1 --port 8080 --demo --lock-pairing --demo-email demo
 
 ## Community vs. Commercial Pro+
 
-- **Community (`$0`, Elastic License 2.0):** Single operator + unlimited `read_only` demo users, unlimited Vahans and runs, device pairing & key rotation, Ed25519 signed bundles, shared politeness/backoff rate limits, follow-up discovery jobs, content-hash change tracking (`New` / `Same` / `Changed`), S3 offload, Data Relay, `.zip`/`.jsonl` exports, and purges.
+- **Community (`$0`, Elastic License 2.0):** Single operator + unlimited `read_only` demo users, unlimited Vahans and runs, device pairing & key rotation, Ed25519 signed bundles, shared politeness/backoff rate limits, follow-up discovery jobs, content-hash change tracking (`New` / `Same` / `Changed`), S3 offload, Data Relay, `.zip`/`.jsonl`/`.csv` exports, and purges.
 - **Pro (`vahak.commercial`):** Offline Ed25519 signed license keys (`vahak license install`), timezone/DST-aware cron & interval scheduling (`vahak schedule`), misfire/overlap/failure circuit-breaker policies, outbound alert channels (signed webhooks, Slack, Discord, SMTP email) & auto-export/webhook completion sinks, plus the Model Context Protocol server (`vahak mcp` / `POST /api/mcp`).
 
 ## Repository Layout
 
-- `src/vahak/`: FastAPI server, dual-dialect SQLAlchemy (`aiosqlite` / PostgreSQL / remote SQLite) models, migrations (`0001`–`0011`), CLI, commercial modules (`src/vahak/commercial/`), and built dashboard SPA
+- `src/vahak/`: FastAPI server, dual-dialect SQLAlchemy (`aiosqlite` / PostgreSQL / remote SQLite) models, migrations (`0001`–`0012`), CLI, commercial modules (`src/vahak/commercial/`), and built dashboard SPA
 - `dashboard/`: Astro + React SPA built into `src/vahak/dashboard/static/`
 - `deploy/`: Caddyfile, systemd units, SQLite backup scripts, and [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md)
+- [`Dockerfile`](Dockerfile) / [`docker-compose.yml`](docker-compose.yml) / [`.env.example`](.env.example): Coordinator container image and Compose stack (SQLite default + optional `postgres` profile)
 - `docs/`: Walkthrough guide in [`docs/demo-script.md`](docs/demo-script.md)
 - `tests/server/`: Server API & licensing/scheduling tests (run standalone without `vahan`)
 - `tests/e2e/`: End-to-end server + `vahan` worker tests
