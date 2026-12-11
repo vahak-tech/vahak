@@ -36,6 +36,7 @@ export type Me = {
   csrf_token: string;
   pilot_key_fingerprint: string | null;
   entitlements?: Entitlements;
+  docs_url?: string;
 };
 
 export type Owner = { name: string | null; contact: string | null; note: string | null };

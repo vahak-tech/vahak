@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from vahak.api import deps
+from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError, too_many
 from vahak.api.netutil import egress_key
@@ -37,8 +37,62 @@ async def _me(request: Request, user: User, token: str) -> dict:
         "org": {"id": org.id, "name": org.name},
         "csrf_token": state.keys.csrf_token(token),
         "pilot_key_fingerprint": key_fingerprint(public_key) if public_key else None,
-        "entitlements": entitlements.model_dump(mode="json"),
+        "entitlements": views.entitlements(entitlements, read_only=user.read_only),
+        "docs_url": state.config.docs_url,
     }
+
+
+@router.get("/auth/mode")
+async def auth_mode(request: Request):
+    state = app_state(request)
+    email = (state.config.demo_login_email or "").strip().lower()
+    demo_enabled = False
+    if email:
+        async with state.db.read() as session:
+            user = await session.scalar(select(User).where(User.email == email))
+            demo_enabled = bool(user and not user.disabled_at and user.read_only)
+    return {"demo_enabled": demo_enabled}
+
+
+@router.post("/auth/demo-login")
+async def demo_login(request: Request, response: Response):
+    deps.check_origin(request)
+    state = app_state(request)
+    ip = await deps.observed_ip(request)
+    ip_key = egress_key(ip)
+    wait = state.limits.login_ip.retry_after(ip_key)
+    if wait:
+        raise too_many(wait)
+    state.limits.login_ip.add(ip_key)
+    email = (state.config.demo_login_email or "").strip().lower()
+    if not email:
+        raise ApiError("demo_disabled", "Demo login is not enabled on this server.", status=403)
+    async with state.db.read() as session:
+        user = await session.scalar(select(User).where(User.email == email))
+    if not user or user.disabled_at or not user.read_only:
+        raise ApiError("demo_disabled", "Demo login is not available for that account.", status=403)
+    async with state.db.write() as session:
+        token = sessions.create(session, user, ip, request.headers.get("user-agent", ""))
+        trail.record(
+            session,
+            user.org_id,
+            "login",
+            actor_type="user",
+            actor_id=user.id,
+            ip=ip,
+            demo=True,
+        )
+    cookie_name, secure = sessions.cookie_settings(state.config)
+    response.set_cookie(
+        cookie_name,
+        token,
+        max_age=int(sessions.ABSOLUTE.total_seconds()),
+        path="/",
+        secure=secure,
+        httponly=True,
+        samesite="lax",
+    )
+    return await _me(request, user, token)
 
 
 @router.post("/auth/login")

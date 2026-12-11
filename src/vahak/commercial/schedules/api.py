@@ -123,7 +123,12 @@ async def list_schedules(
             q = q.where(JobSchedule.enabled.is_(enabled))
         rows = list(await session.scalars(q.order_by(JobSchedule.created_at.desc())))
         src_names = {s.id: s.name for s in await session.scalars(owned(Source, who.org_id))}
-        return {"schedules": [views.schedule(r, src_names.get(r.source_id, "")) for r in rows]}
+        return {
+            "schedules": [
+                views.schedule(r, src_names.get(r.source_id, ""), read_only=who.user.read_only)
+                for r in rows
+            ]
+        }
 
 
 @router.post("/preview")
@@ -205,7 +210,7 @@ async def get_schedule(schedule_id: UUID, request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         row = await get_owned(session, JobSchedule, who.org_id, schedule_id)
         src = await get_owned(session, Source, who.org_id, row.source_id)
-        return views.schedule(row, src.name)
+        return views.schedule(row, src.name, read_only=who.user.read_only)
 
 
 @router.patch("/{schedule_id}")

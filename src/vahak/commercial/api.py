@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from vahak.api import deps
+from vahak.api import deps, views
 from vahak.api.deps import Admin, app_state
 from vahak.api.errors import ApiError
 from vahak.commercial.keys import LicenseError
@@ -30,12 +30,15 @@ class InstallLicenseInput(BaseModel):
 
 
 @router.get("/license")
-async def get_license(request: Request, _who: Admin = Who):
+async def get_license(request: Request, who: Admin = Who):
     state = app_state(request)
     async with state.db.read() as session:
         token = await current_token(session)
         ent = await current_entitlements(session, state.config)
-    return {"installed": bool(token), "license": ent.model_dump(mode="json")}
+    return {
+        "installed": bool(token),
+        "license": views.entitlements(ent, read_only=who.user.read_only),
+    }
 
 
 @router.put("/license")
