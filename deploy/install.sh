@@ -177,6 +177,10 @@ detect_pkg_mgr() {
   fi
 }
 
+apt_get() {
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 "$@"
+}
+
 ensure_dashboard_built() {
   local repo_dir="$1"
   local static_index="${repo_dir}/src/vahak/dashboard/static/index.html"
@@ -208,7 +212,7 @@ ensure_dashboard_built() {
       local mgr
       mgr="$(detect_pkg_mgr)"
       if [[ "${mgr}" == "apt" ]]; then
-        apt-get update -qq && apt-get install -y -qq xz-utils curl
+        apt_get update -qq && apt_get install -y -qq xz-utils curl
       elif [[ "${mgr}" == "dnf" ]]; then
         dnf install -y xz curl
       fi
@@ -241,12 +245,12 @@ install_caddy_if_needed() {
   info "Installing Caddy..."
   case "${mgr}" in
     apt)
-      apt-get update -qq
-      apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg
+      apt_get update -qq
+      apt_get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg
       curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
       curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /etc/apt/sources.list.d/caddy-stable.list >/dev/null
-      apt-get update -qq
-      apt-get install -y -qq caddy
+      apt_get update -qq
+      apt_get install -y -qq caddy
       ;;
     dnf)
       dnf install -y 'dnf-command(copr)' caddy || {
@@ -431,7 +435,7 @@ ensure_docker() {
     local mgr
     mgr="$(detect_pkg_mgr)"
     if [[ "${mgr}" == "apt" ]]; then
-      apt-get update -qq && apt-get install -y -qq docker-compose-plugin
+      apt_get update -qq && apt_get install -y -qq docker-compose-plugin
     elif [[ "${mgr}" == "dnf" ]]; then
       dnf install -y docker-compose-plugin
     else
