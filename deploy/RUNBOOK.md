@@ -5,9 +5,11 @@ or announce anything until the checks at the end pass.
 
 ## Automated Linux Installer (`deploy/install.sh`)
 
-On Ubuntu/Debian or Fedora/RHEL VMs, you can run the interactive, idempotent installer instead of running each manual step below:
+On Ubuntu/Debian or Fedora/RHEL VMs, clone [`https://github.com/vahak-tech/vahak`](https://github.com/vahak-tech/vahak) and run the interactive, idempotent installer instead of running each manual step below:
 
 ```sh
+git clone https://github.com/vahak-tech/vahak.git
+cd vahak
 sudo bash deploy/install.sh
 # or non-interactive via env overrides:
 sudo VAHAK_DEPLOY_MODE=docker VAHAK_DOMAIN=demo.vahak.tech VAHAK_DB_MODE=sqlite \
@@ -15,7 +17,19 @@ sudo VAHAK_DEPLOY_MODE=docker VAHAK_DOMAIN=demo.vahak.tech VAHAK_DB_MODE=sqlite 
   bash deploy/install.sh --non-interactive
 ```
 
-The installer walks through deployment mode (`docker` Compose or native `systemd`), domain & optional `/etc/caddy/Caddyfile` HTTPS configuration, database backend (`sqlite`, managed/external `postgres`, bundled Docker `postgres`, or `turso`), initial admin setup, and optional `pilot.key` generation without storing plaintext passwords permanently in systemd units or `.env` (building the dashboard automatically with Node 22 if prebuilt assets are not already present). Read-only demo mode is configured manually afterward (Section 4).
+### What `install.sh` does
+
+1. **Collects configuration:** Deployment mode (`docker` Compose or native `systemd`), public domain (`VAHAK_PUBLIC_URL=https://<domain>`), optional `/etc/caddy/Caddyfile` HTTPS reverse proxy, database backend (`sqlite`, managed/external `postgres`, bundled Docker `postgres`, or `turso`), initial admin user (`VAHAK_ADMIN_EMAIL` / hidden `VAHAK_ADMIN_PASSWORD`), and whether to generate `pilot.key` on the server.
+2. **Builds missing dashboard assets:** Inside a fresh git clone without `src/vahak/dashboard/static/index.html`, builds `dashboard/` automatically (temporarily downloading Node.js `v24.11.1` if `node >= 22.23.4` is not installed, then removing the temp directory).
+3. **Installs & configures the runtime:**
+   - **Native `systemd` mode:** Creates the unprivileged system user `vahak` (`--home /var/lib/vahak --shell /usr/sbin/nologin`) owning `/var/lib/vahak` (`VAHAK_DATA_DIR`), installs `uv` and `vahak[postgres,turso]` into the `/opt/vahak` virtualenv (prompting to wipe or upgrade in-place if `/opt/vahak` already exists; `/var/lib/vahak` data is preserved), symlinks `/usr/local/bin/vahak -> /opt/vahak/bin/vahak`, writes `0600` `/etc/vahak/vahak.env` (without storing plaintext passwords), runs `vahak migrate` + `trusted-proxies 127.0.0.1 ::1`, installs/starts `vahak.service` (plus `vahak-backup.timer` & `/var/backups/vahak` for SQLite), and configures Caddy with `apt` lock waiting (`DPkg::Lock::Timeout=120`).
+   - **Docker Compose mode:** Installs Docker + Compose plugin if missing, writes `0600` `.env`, starts the non-root `vahak` container (`VAHAK_DATA_DIR=/data`, plus `postgres:16-alpine` under `--profile postgres` when chosen), scrubs `VAHAK_ADMIN_PASSWORD` from `.env` once `/healthz` passes, sets `trusted-proxies`, and optionally generates `/data/pilot.key`.
+4. **Creates initial accounts & keys:** Creates only the single initial admin login (`VAHAK_ADMIN_EMAIL`) via `vahak migrate` and optionally creates `pilot.key`. Read-only demo mode is configured manually afterward (Section 4).
+
+> **Running CLI commands after native `systemd` install:** Because `/var/lib/vahak` is owned by the `vahak` system user, run post-install CLI commands as `vahak` with `VAHAK_DATA_DIR=/var/lib/vahak`:
+> ```sh
+> sudo -u vahak env VAHAK_DATA_DIR=/var/lib/vahak vahak admin add-demo --email viewer@example.org
+> ```
 
 ## 1. The machine
 
@@ -24,7 +38,7 @@ A small Linux VM with a public IP and a DNS name. Install Python 3.10+, `uv`, an
 ```sh
 sudo useradd --system --home /var/lib/vahak --create-home --shell /usr/sbin/nologin vahak
 sudo mkdir -p /opt/vahak && sudo chown $USER /opt/vahak
-git clone <the repository> /opt/vahak/src            # or copy the release archive
+git clone https://github.com/vahak-tech/vahak.git /opt/vahak/src            # or copy the release archive
 cd /opt/vahak/src && (cd dashboard && npm ci && npm run build)
 uv tool install --tool-dir /opt/vahak --bin-dir /opt/vahak/bin .
 sudo cp -r deploy /opt/vahak/deploy
@@ -98,6 +112,6 @@ For external databases (`VAHAK_DATABASE_URL`):
 
 ## Release
 
-1. `uv run pytest -q`, `ruff`, `uv lock --check`, `tools/check_wheels.py`, dashboard build + audit.
+1. `uv run pytest -q`, `ruff`, `uv lock --check`, `tools/check_wheel.py`, dashboard build + audit.
 2. Run `tools/gate2_check.py` on a Linux machine with Podman.
 3. Tag, then build wheels. **Publishing to PyPI or announcing is a decision for the owner.**
