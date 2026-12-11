@@ -3,6 +3,7 @@ import { NavLink, Outlet } from "react-router";
 import {
   Bell,
   CalendarClock,
+  ExternalLink,
   KeyRound,
   LayoutDashboard,
   ListChecks,
@@ -298,6 +299,7 @@ function Toaster() {
 
 export function AppShell() {
   const [open, setOpen] = useState(false);
+  const { me } = useSession();
   useAttentionTitle();
   return (
     <TooltipProvider>
@@ -332,9 +334,39 @@ export function AppShell() {
             <span className="hidden items-center gap-2 font-semibold min-[420px]:flex md:hidden">
               <Mark className="size-5 text-good" /> Vahak
             </span>
-            <div className="ml-auto flex items-center gap-1">
+            <div className="ml-auto flex items-center gap-1.5">
               <CommandPalette screens={NAV} />
               <LiveIndicator />
+              {me.user.read_only && (
+                <>
+                  <Tooltip>
+                    <TooltipTrigger
+                      render={
+                        <span className="hidden items-center gap-1.5 rounded-full border border-warn/40 bg-warn-soft px-2.5 py-0.5 text-xs font-medium text-warn sm:inline-flex">
+                          <span aria-hidden className="size-1.5 rounded-full bg-warn" />
+                          Demo · Read-only
+                        </span>
+                      }
+                    />
+                    <TooltipContent>Live fleet view with write actions disabled.</TooltipContent>
+                  </Tooltip>
+                  <Button
+                    variant="default"
+                    size="sm"
+                    className="h-7 px-2.5 text-xs"
+                    render={
+                      <a
+                        href={me.docs_url ?? "https://vahak.tech/docs"}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >
+                        Get Vahak
+                        <ExternalLink className="ml-1 size-3" />
+                      </a>
+                    }
+                  />
+                </>
+              )}
               <ThemeToggle />
               <UserMenu />
             </div>

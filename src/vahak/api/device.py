@@ -92,6 +92,12 @@ async def _pairing_caller(request: Request) -> tuple[str, str]:
 @router.post("/pairing/requests", status_code=201, dependencies=[Depends(deps.protocol_version)])
 async def pairing_request(body: PairingRequestRequest, request: Request) -> PairingRequestResponse:
     state = app_state(request)
+    if state.config.demo_mode:
+        raise ApiError(
+            "demo_mode",
+            "Unsolicited pairing requests are disabled in demo mode.",
+            status=403,
+        )
     ip, key = await _pairing_caller(request)
     _check_body_version(body.protocol_version)
     wait = state.limits.pairing_request.take(key)
@@ -109,6 +115,12 @@ async def pairing_complete(
     body: PairingCompleteRequest, request: Request
 ) -> PairingCompleteResponse:
     state = app_state(request)
+    if state.config.lock_pairing:
+        raise ApiError(
+            "pairing_locked",
+            "Device pairing is locked in demo mode.",
+            status=403,
+        )
     ip, key = await _pairing_caller(request)
     _check_body_version(body.protocol_version)
     # A turn is taken before the code is looked at, so parallel guesses are limited too.

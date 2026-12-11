@@ -301,7 +301,10 @@ async def _call_tool(
                 src_names = {s.id: s.name for s in await session.scalars(owned(Source, org_id))}
                 items = [
                     views.job(
-                        r, src_names.get(r.source_id, ""), await jobs.counts(session, org_id, r.id)
+                        r,
+                        src_names.get(r.source_id, ""),
+                        await jobs.counts(session, org_id, r.id),
+                        read_only=read_only,
                     )
                     for r in rows
                 ]
@@ -322,7 +325,10 @@ async def _call_tool(
                     )
                 )
             return _tool_text(
-                {**views.job(row, src.name, counts), "targets": [views.target(t) for t in targets]}
+                {
+                    **views.job(row, src.name, counts, read_only=read_only),
+                    "targets": [views.target(t) for t in targets],
+                }
             )
 
         if name == "create_job":
@@ -451,7 +457,12 @@ async def _call_tool(
                 rows = list(await session.scalars(q.order_by(JobSchedule.created_at.desc())))
                 src_names = {s.id: s.name for s in await session.scalars(owned(Source, org_id))}
             return _tool_text(
-                {"schedules": [views.schedule(r, src_names.get(r.source_id, "")) for r in rows]}
+                {
+                    "schedules": [
+                        views.schedule(r, src_names.get(r.source_id, ""), read_only=read_only)
+                        for r in rows
+                    ]
+                }
             )
 
         if name == "create_schedule":
@@ -536,7 +547,9 @@ async def _call_tool(
                         owned(AlertChannel, org_id).order_by(AlertChannel.created_at)
                     )
                 )
-            return _tool_text({"alerts": [views.alert_channel(r) for r in rows]})
+            return _tool_text(
+                {"alerts": [views.alert_channel(r, read_only=read_only) for r in rows]}
+            )
 
         if name == "create_export":
             async with state.db.write() as session:

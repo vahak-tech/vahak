@@ -251,6 +251,8 @@ class Unblock(Strict):
 
 @router.get("/pairing-codes")
 async def list_codes(request: Request, who: Admin = Who):
+    if who.user.read_only:
+        return {"codes": []}
     async with app_state(request).db.read() as session:
         rows = await session.execute(
             select(PairingCode, Device.name)
@@ -325,6 +327,8 @@ async def rotate_code(code_id: UUID, request: Request, who: Admin = Who):
 
 @router.get("/pairing-requests")
 async def list_requests(request: Request, who: Admin = Who):
+    if who.user.read_only:
+        return {"requests": []}
     async with app_state(request).db.read() as session:
         waiting = await pairing.awaiting_approval(session, who.org_id)
         return {"requests": [views.pairing_request(d) for d in waiting]}
@@ -357,7 +361,9 @@ async def approve_request(request_id: UUID, request: Request, who: Admin = Who):
 # --- devices -----------------------------------------------------------------
 
 
-async def _device_views(request: Request, session, org_id: UUID, rows: list[Device]):
+async def _device_views(
+    request: Request, session, org_id: UUID, rows: list[Device], *, read_only: bool = False
+):
     state = app_state(request)
     running = await session.execute(
         select(Attempt.device_id, Attempt.id, Attempt.job_id, JobTarget.url)
@@ -373,6 +379,7 @@ async def _device_views(request: Request, session, org_id: UUID, rows: list[Devi
             connected=state.hub.is_connected(d.id),
             paused=d.paused,
             current=current.get(d.id),
+            read_only=read_only,
         )
         for d in rows
     ]
@@ -384,14 +391,20 @@ async def list_devices(request: Request, who: Admin = Who):
         rows = list(
             await session.scalars(owned(Device, who.org_id).order_by(Device.created_at, Device.id))
         )
-        return {"devices": await _device_views(request, session, who.org_id, rows)}
+        return {
+            "devices": await _device_views(
+                request, session, who.org_id, rows, read_only=who.user.read_only
+            )
+        }
 
 
 @router.get("/devices/{device_id}")
 async def get_device(device_id: UUID, request: Request, who: Admin = Who):
     async with app_state(request).db.read() as session:
         row = await get_owned(session, Device, who.org_id, device_id)
-        return (await _device_views(request, session, who.org_id, [row]))[0]
+        return (
+            await _device_views(request, session, who.org_id, [row], read_only=who.user.read_only)
+        )[0]
 
 
 @router.patch("/devices/{device_id}")
@@ -926,7 +939,9 @@ async def rate_state(request: Request, who: Admin = Who):
             entries.append(
                 {
                     "host": row.name,
-                    "egress_ip": row.egress_ip,
+                    "egress_ip": (
+                        views.mask_ip(row.egress_ip) if who.user.read_only else row.egress_ip
+                    ),
                     "state": state,
                     "backoff_until": until,
                 }
@@ -988,9 +1003,11 @@ async def unblock(body: Unblock, request: Request, who: Admin = Who):
 # --- jobs --------------------------------------------------------------------
 
 
-async def _job_view(session, org_id: UUID, row: Job) -> dict:
+async def _job_view(session, org_id: UUID, row: Job, *, read_only: bool = False) -> dict:
     source = await get_owned(session, Source, org_id, row.source_id)
-    return views.job(row, source.name, await jobs.counts(session, org_id, row.id))
+    return views.job(
+        row, source.name, await jobs.counts(session, org_id, row.id), read_only=read_only
+    )
 
 
 @router.get("/jobs")
@@ -1015,7 +1032,9 @@ async def list_jobs(
             )
         )
         return {
-            "jobs": [await _job_view(session, who.org_id, r) for r in rows],
+            "jobs": [
+                await _job_view(session, who.org_id, r, read_only=who.user.read_only) for r in rows
+            ],
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -1115,9 +1134,12 @@ async def get_job(
             .limit(attempts_limit)
         )
         return {
-            **await _job_view(session, who.org_id, row),
+            **await _job_view(session, who.org_id, row, read_only=who.user.read_only),
             "targets": [views.target(t) for t in targets],
-            "attempts": [views.attempt(a, url, name) for a, url, name in attempts],
+            "attempts": [
+                views.attempt(a, url, name, read_only=who.user.read_only)
+                for a, url, name in attempts
+            ],
         }
 
 
@@ -1261,7 +1283,7 @@ async def list_storage_targets(
         if not include_archived:
             q = q.where(StorageTarget.archived_at.is_(None))
         rows = list(await session.scalars(q.order_by(StorageTarget.name, StorageTarget.id)))
-        return {"targets": [views.storage_target(r) for r in rows]}
+        return {"targets": [views.storage_target(r, read_only=who.user.read_only) for r in rows]}
 
 
 @router.post("/storage-targets", status_code=201)
@@ -1717,7 +1739,7 @@ async def activity_trail(
             )
         )
         return {
-            "events": [views.event(r) for r in rows],
+            "events": [views.event(r, read_only=who.user.read_only) for r in rows],
             "total": total,
             "limit": limit,
             "offset": offset,
@@ -1775,7 +1797,7 @@ async def list_alerts(request: Request, who: Admin = Who):
                 owned(AlertChannel, who.org_id).order_by(AlertChannel.created_at.desc())
             )
         )
-        return {"alerts": [views.alert_channel(r) for r in rows]}
+        return {"alerts": [views.alert_channel(r, read_only=who.user.read_only) for r in rows]}
 
 
 @router.post("/alerts", status_code=201, dependencies=[ProAlerts])
@@ -1824,8 +1846,10 @@ async def get_alert(channel_id: UUID, request: Request, who: Admin = Who):
             )
         )
         return {
-            **views.alert_channel(row),
-            "deliveries": [views.alert_delivery(d) for d in deliveries],
+            **views.alert_channel(row, read_only=who.user.read_only),
+            "deliveries": [
+                views.alert_delivery(d, read_only=who.user.read_only) for d in deliveries
+            ],
         }
 
 

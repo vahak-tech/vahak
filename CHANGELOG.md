@@ -4,6 +4,25 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.1] - 2026-12-11
+
+Public read-only demo hardening, server-wide pairing lockdown, and packaging pin alignment (`vahak-protocol` `2.0`–`2.1`).
+
+### Added
+- **Server-Wide Demo Mode & Pairing Lockdown (`vahak.config`, `vahak.cli`, `api.device`):**
+  - Added `--demo / --no-demo` (`VAHAK_DEMO=1`), `--lock-pairing / --no-lock-pairing` (`VAHAK_LOCK_PAIRING=1`), `--demo-email` (`VAHAK_DEMO_LOGIN_EMAIL`), and `--docs-url` (`VAHAK_DOCS_URL`, default `https://vahak.tech/docs`) on `vahak serve`.
+  - When `demo_mode` is enabled, `POST /v1/pairing/requests` returns `403` server-wide without creating pending device rows; when `lock_pairing` is enabled, `POST /v1/pairing/complete` returns `403` while already-paired Vahans continue operating normally on `/v1/*`.
+- **Per-Session Privacy Redaction (`api.views`, `api.admin`, `commercial.api`, `commercial.mcp`):**
+  - Masked `egress_ip` / `ip` deterministically (`203.0.113.<n>`), `owner.contact`, `alert_channel.endpoint_url` & sensitive `config` fields, `job.on_complete_webhook_url`, `schedule.on_complete_webhook_url`, `storage_target.endpoint_url` & `access_key_preview`, `rate_state`, `trail` event IPs, and license holder `email` for `read_only` sessions and `read_only` MCP callers while leaving admin and `/v1/*` worker behavior untouched.
+  - Returned empty lists on `GET /api/pairing-requests` and `GET /api/pairing-codes` for `read_only` callers.
+- **Opt-In 1-Click Demo Login & Header CTA (`api.auth`, `dashboard/`):**
+  - Added `GET /api/auth/mode` (`{"demo_enabled": bool}`) and `POST /api/auth/demo-login` (active only when `demo_mode` is `True` and a valid `read_only` demo account exists, with Origin check and IP rate-limiting) plus `docs_url` in `GET /api/me`.
+  - Added `"Try Live Read-Only Demo"` button on `/login` and top-right `Demo · Read-only` badge + `Get Vahak` CTA button next to `<LiveIndicator />` in the dashboard shell.
+  - Updated `McpSetupDialog` to display all 14 MCP tools (adding `get_page_diff` and `search_pages`) and warn `read_only` demo users that HTTP `/api/mcp` is disabled in demo mode.
+
+### Changed
+- Updated `local-worker` optional dependency pin in `pyproject.toml` to `vahan>=0.3,<0.4` (matching `dev`).
+
 ## [0.3.0] - 2026-12-10
 
 Use-case enablers across backend services, APIs, recipes, MCP, and Dashboard SPA (`vahak-protocol` `2.0`–`2.1`).

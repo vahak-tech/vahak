@@ -2,6 +2,7 @@
 
 import logging
 import os
+from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
 
@@ -139,7 +140,30 @@ def reset_password(email: str = typer.Option(...)) -> None:
 
 
 @app.command()
-def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
+def serve(
+    host: str = "127.0.0.1",
+    port: int = 8000,
+    demo: bool | None = typer.Option(
+        None,
+        "--demo/--no-demo",
+        help="Run in public demo mode (blocks unsolicited pairing requests).",
+    ),
+    lock_pairing: bool | None = typer.Option(
+        None,
+        "--lock-pairing/--no-lock-pairing",
+        help="Disable POST /v1/pairing/complete once demo Vahans are paired.",
+    ),
+    demo_email: str | None = typer.Option(
+        None,
+        "--demo-email",
+        help="Explicit read-only account email for 1-click demo login.",
+    ),
+    docs_url: str | None = typer.Option(
+        None,
+        "--docs-url",
+        help="URL for the Get Vahak CTA button in demo mode.",
+    ),
+) -> None:
     """Run the server. Put TLS in front of it for anything but this machine."""
     import uvicorn
 
@@ -152,6 +176,20 @@ def serve(host: str = "127.0.0.1", port: int = 8000) -> None:
     if concurrency != "1":
         _fail(RuntimeError("Vahak runs as a single process; unset WEB_CONCURRENCY or set it to 1."))
     config = Config.from_env()
+    updates: dict[str, object] = {}
+    if demo is not None:
+        updates["demo_mode"] = demo
+    if lock_pairing is not None:
+        updates["lock_pairing"] = lock_pairing
+    if demo_email is not None:
+        cleaned_email = demo_email.strip().lower()
+        updates["demo_login_email"] = cleaned_email or None
+    if docs_url is not None:
+        cleaned_docs = docs_url.strip()
+        if cleaned_docs:
+            updates["docs_url"] = cleaned_docs
+    if updates:
+        config = replace(config, **updates)
     try:
         application = create_app(config)
     except RuntimeError as problem:

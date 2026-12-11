@@ -41,6 +41,17 @@ export VAHAK_DATABASE_URL="libsql://your-db-org.turso.io"
 export VAHAK_DATABASE_AUTH_TOKEN="your-turso-auth-token"
 ```
 
+## Public Read-Only Demo Mode
+
+To host a public read-only demo instance alongside live paired Vahans:
+
+```sh
+vahak admin add-demo --email demo@example.test
+vahak serve --host 127.0.0.1 --port 8080 --demo --lock-pairing --demo-email demo@example.test
+```
+
+`--demo` (`VAHAK_DEMO=1`) blocks unsolicited `POST /v1/pairing/requests` server-wide, enables the optional `"Try Live Read-Only Demo"` login for a `read_only` account (`--demo-email` / `VAHAK_DEMO_LOGIN_EMAIL`, or auto-selected if omitted), redacts IPs, owner contacts, webhook/S3 endpoints, and license email for `read_only` sessions, and shows a `Demo · Read-only` badge plus `Get Vahak` CTA (`--docs-url` / `VAHAK_DOCS_URL`) in the dashboard header. `--lock-pairing` (`VAHAK_LOCK_PAIRING=1`) also disables `POST /v1/pairing/complete` once demo workers are paired.
+
 ## Community vs. Commercial Pro+
 
 - **Community (`$0`, Elastic License 2.0):** Single operator + unlimited `read_only` demo users, unlimited Vahans and runs, device pairing & key rotation, Ed25519 signed bundles, shared politeness/backoff rate limits, follow-up discovery jobs, content-hash change tracking (`New` / `Same` / `Changed`), S3 offload, Data Relay, `.zip`/`.jsonl` exports, and purges.

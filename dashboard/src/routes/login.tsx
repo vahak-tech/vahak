@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Navigate, useLocation } from "react-router";
 import { Mark } from "@/components/app/shell";
 import { ThemeToggle } from "@/components/app/theme-toggle";
@@ -14,7 +14,20 @@ export function Login() {
   const location = useLocation();
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [demoEnabled, setDemoEnabled] = useState(false);
   const from = (location.state as { from?: string } | null)?.from ?? "/";
+
+  useEffect(() => {
+    let active = true;
+    api<{ demo_enabled: boolean }>("GET", "/auth/mode")
+      .then((res) => {
+        if (active) setDemoEnabled(Boolean(res.demo_enabled));
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   if (me) return <Navigate to={from} replace />;
 
@@ -25,6 +38,17 @@ export function Login() {
     setError(null);
     try {
       setMe(await api<Me>("POST", "/auth/login", { email: form.get("email"), password: form.get("password") }));
+    } catch (problem) {
+      setError(errorText(problem));
+      setBusy(false);
+    }
+  }
+
+  async function demoLogin() {
+    setBusy(true);
+    setError(null);
+    try {
+      setMe(await api<Me>("POST", "/auth/demo-login"));
     } catch (problem) {
       setError(errorText(problem));
       setBusy(false);
@@ -69,6 +93,11 @@ export function Login() {
         <Button type="submit" size="lg" disabled={busy} className="h-9">
           {busy ? "Signing in…" : "Sign in"}
         </Button>
+        {demoEnabled && (
+          <Button type="button" variant="outline" size="lg" disabled={busy} onClick={demoLogin} className="h-9">
+            Try Live Read-Only Demo
+          </Button>
+        )}
       </form>
       <p className="mt-6 text-sm text-muted-foreground">
         A demo login can look at everything it is shown and change nothing.
