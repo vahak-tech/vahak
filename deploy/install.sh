@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Interactive, idempotent Linux installer for the Vahak coordinator server.
-# Supports Docker Compose or native systemd + Caddy TLS + SQLite/PostgreSQL/Turso + Demo mode.
+# Supports Docker Compose or native systemd + Caddy TLS + SQLite/PostgreSQL/Turso.
+# Read-only demo mode (--demo / --lock-pairing) is intentionally configured manually afterward;
+# see deploy/RUNBOOK.md.
 set -euo pipefail
+
+export PATH="/usr/local/bin:${PATH}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -10,6 +14,7 @@ if [[ ! -f "${REPO_ROOT}/pyproject.toml" ]]; then
 fi
 
 NON_INTERACTIVE=0
+NODE_VERSION="v22.14.0"
 
 usage() {
   cat <<'EOF'
@@ -23,7 +28,7 @@ Options:
 
 Environment overrides (also used in --non-interactive mode):
   VAHAK_DEPLOY_MODE         docker | systemd (default: docker)
-  VAHAK_DOMAIN              Public hostname, e.g. demo.vahak.tech (required)
+  VAHAK_DOMAIN              Public hostname, e.g. vahak.example.org (required)
   VAHAK_CONFIGURE_CADDY     1 | 0 (default: 1)
   VAHAK_DB_MODE             sqlite | postgres | bundled-postgres | turso (default: sqlite)
   VAHAK_DATABASE_URL        External DB URL (required for postgres and turso modes)
@@ -31,11 +36,6 @@ Environment overrides (also used in --non-interactive mode):
   VAHAK_DATABASE_SSL_MODE   PostgreSQL / libSQL SSL mode (e.g. require)
   VAHAK_ADMIN_EMAIL         Initial admin email (required on first setup)
   VAHAK_ADMIN_PASSWORD      Initial admin password (required on first setup)
-  VAHAK_DEMO                1 | 0 (default: 0)
-  VAHAK_DEMO_LOGIN_EMAIL    Read-only demo email (when VAHAK_DEMO=1)
-  VAHAK_DEMO_PASSWORD       Read-only demo password (when creating demo user)
-  VAHAK_DOCS_URL            Get Vahak CTA URL (default: https://vahak.tech/docs)
-  VAHAK_LOCK_PAIRING        1 | 0 (default: 0)
   VAHAK_GENERATE_PILOT_KEY  1 | 0 (default: 0)
 EOF
 }
@@ -153,7 +153,7 @@ prompt_yes_no() {
     return 0
   fi
   local hint="y/N"
-  if [[ "${default_yn,,}" == "y" || "${default_yn}" == "1" ]]; then
+  if [[ "${default_yn,,}" == "y" || "${default_yn,,}" == "1" ]]; then
     hint="Y/n"
   fi
   local reply=""
@@ -173,6 +173,57 @@ detect_pkg_mgr() {
   else
     echo "unknown"
   fi
+}
+
+ensure_dashboard_built() {
+  local repo_dir="$1"
+  local static_index="${repo_dir}/src/vahak/dashboard/static/index.html"
+  if [[ -f "${static_index}" ]]; then
+    return 0
+  fi
+  [[ -d "${repo_dir}/dashboard" && -f "${repo_dir}/dashboard/package.json" ]] || \
+    die "Prebuilt dashboard assets missing at ${static_index} and ${repo_dir}/dashboard was not found."
+
+  info "Building dashboard static assets..."
+  local node_major=0
+  if command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1; then
+    node_major="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+  fi
+
+  local tmp_node=""
+  if [[ "${node_major}" -lt 22 ]]; then
+    local arch=""
+    case "$(uname -m)" in
+      x86_64|amd64) arch="x64" ;;
+      aarch64|arm64) arch="arm64" ;;
+      *) die "Node.js >= 22 is required to build the dashboard on architecture $(uname -m)." ;;
+    esac
+    if ! command -v xz >/dev/null 2>&1; then
+      local mgr
+      mgr="$(detect_pkg_mgr)"
+      if [[ "${mgr}" == "apt" ]]; then
+        apt-get update -qq && apt-get install -y -qq xz-utils curl
+      elif [[ "${mgr}" == "dnf" ]]; then
+        dnf install -y xz curl
+      fi
+    fi
+    tmp_node="$(mktemp -d)"
+    local url="https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-linux-${arch}.tar.xz"
+    info "Downloading Node.js ${NODE_VERSION} (${arch}) to build dashboard..."
+    curl -fsSL "${url}" | tar -xJf - -C "${tmp_node}" --strip-components=1
+    export PATH="${tmp_node}/bin:${PATH}"
+  fi
+
+  (
+    cd "${repo_dir}/dashboard"
+    npm ci
+    ASTRO_TELEMETRY_DISABLED=1 npm run build
+  )
+
+  if [[ -n "${tmp_node}" ]]; then
+    rm -rf "${tmp_node}"
+  fi
+  [[ -f "${static_index}" ]] || die "Dashboard build finished without ${static_index}."
 }
 
 install_caddy_if_needed() {
@@ -287,7 +338,7 @@ if [[ "${VAHAK_DEPLOY_MODE}" != "docker" && "${VAHAK_DEPLOY_MODE}" != "systemd" 
 fi
 
 VAHAK_DOMAIN="${VAHAK_DOMAIN:-}"
-prompt_value VAHAK_DOMAIN "Public domain (e.g. demo.vahak.tech)"
+prompt_value VAHAK_DOMAIN "Public domain (e.g. vahak.example.org)"
 VAHAK_PUBLIC_URL="https://${VAHAK_DOMAIN}"
 
 VAHAK_CONFIGURE_CADDY="${VAHAK_CONFIGURE_CADDY:-}"
@@ -354,22 +405,6 @@ VAHAK_ADMIN_PASSWORD="${VAHAK_ADMIN_PASSWORD:-}"
 prompt_value VAHAK_ADMIN_EMAIL "Admin email"
 prompt_secret VAHAK_ADMIN_PASSWORD "Admin password"
 
-VAHAK_DEMO="${VAHAK_DEMO:-}"
-prompt_yes_no VAHAK_DEMO "Enable public read-only demo mode (--demo)?" "n"
-VAHAK_DEMO_LOGIN_EMAIL="${VAHAK_DEMO_LOGIN_EMAIL:-}"
-VAHAK_DEMO_PASSWORD="${VAHAK_DEMO_PASSWORD:-}"
-VAHAK_DOCS_URL="${VAHAK_DOCS_URL:-https://vahak.tech/docs}"
-VAHAK_LOCK_PAIRING="${VAHAK_LOCK_PAIRING:-}"
-
-if [[ "${VAHAK_DEMO}" -eq 1 ]]; then
-  prompt_value VAHAK_DEMO_LOGIN_EMAIL "Read-only demo account email" "demo@${VAHAK_DOMAIN}"
-  prompt_secret VAHAK_DEMO_PASSWORD "Read-only demo account password"
-  prompt_value VAHAK_DOCS_URL "Docs / Get Vahak CTA URL" "${VAHAK_DOCS_URL}"
-  prompt_yes_no VAHAK_LOCK_PAIRING "Lock POST /v1/pairing/complete now (--lock-pairing)? Leave OFF until demo Vahans are paired" "n"
-else
-  VAHAK_LOCK_PAIRING="0"
-fi
-
 VAHAK_GENERATE_PILOT_KEY="${VAHAK_GENERATE_PILOT_KEY:-}"
 prompt_yes_no VAHAK_GENERATE_PILOT_KEY "Generate pilot.key on this server? (Say no if signing bundles from your laptop)" "n"
 
@@ -394,7 +429,7 @@ ensure_docker() {
     elif [[ "${mgr}" == "dnf" ]]; then
       dnf install -y docker-compose-plugin
     else
-      die "Docker Compose v2 plugin (`docker compose`) is missing."
+      die "Docker Compose v2 plugin (docker compose) is missing."
     fi
   fi
 }
@@ -404,15 +439,7 @@ if [[ "${VAHAK_DEPLOY_MODE}" == "docker" ]]; then
   [[ -f "${WORK_DIR}/docker-compose.yml" ]] || die "docker-compose.yml not found in ${WORK_DIR}. Run install.sh from a Vahak repo checkout."
 
   ensure_docker
-
-  if [[ ! -f "${WORK_DIR}/src/vahak/dashboard/static/index.html" ]]; then
-    if command -v npm >/dev/null 2>&1 && [[ -d "${WORK_DIR}/dashboard" ]]; then
-      info "Building dashboard static assets..."
-      (cd "${WORK_DIR}/dashboard" && npm ci && npm run build)
-    else
-      die "Prebuilt dashboard static assets missing at ${WORK_DIR}/src/vahak/dashboard/static/index.html."
-    fi
-  fi
+  ensure_dashboard_built "${WORK_DIR}"
 
   info "Writing 0600 ${WORK_DIR}/.env..."
   (
@@ -427,10 +454,6 @@ VAHAK_DATABASE_SSL_MODE=${VAHAK_DATABASE_SSL_MODE}
 POSTGRES_DB=${POSTGRES_DB}
 POSTGRES_USER=${POSTGRES_USER}
 POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
-VAHAK_DEMO=${VAHAK_DEMO}
-VAHAK_LOCK_PAIRING=${VAHAK_LOCK_PAIRING}
-VAHAK_DEMO_LOGIN_EMAIL=${VAHAK_DEMO_LOGIN_EMAIL}
-VAHAK_DOCS_URL=${VAHAK_DOCS_URL}
 EOF
   )
   chmod 0600 "${WORK_DIR}/.env"
@@ -451,7 +474,6 @@ EOF
   info "Building and starting Vahak container..."
   docker "${COMPOSE_ARGS[@]}" up -d --build vahak
 
-  # Ensure container healthcheck / startup migration completed before post-install CLI steps.
   if [[ "${VAHAK_CONFIGURE_CADDY}" -eq 1 ]]; then
     configure_caddy "${VAHAK_DOMAIN}"
   fi
@@ -463,19 +485,6 @@ EOF
 
   info "Configuring trusted proxies inside container..."
   docker "${COMPOSE_ARGS[@]}" exec -T vahak vahak admin trusted-proxies 127.0.0.1 ::1 172.16.0.0/12 10.0.0.0/8 192.168.0.0/16
-
-  if [[ "${VAHAK_DEMO}" -eq 1 ]]; then
-    info "Ensuring read-only demo account (${VAHAK_DEMO_LOGIN_EMAIL}) exists..."
-    demo_out=""
-    if ! demo_out="$(docker "${COMPOSE_ARGS[@]}" exec -T -e "VAHAK_DEMO_PASSWORD=${VAHAK_DEMO_PASSWORD}" vahak vahak admin add-demo --email "${VAHAK_DEMO_LOGIN_EMAIL}" 2>&1)"; then
-      if [[ "${demo_out}" == *"already has an account"* ]]; then
-        printf 'Demo account %s already exists; keeping existing account.\n' "${VAHAK_DEMO_LOGIN_EMAIL}"
-      else
-        die "Failed to create demo user: ${demo_out}"
-      fi
-    fi
-    unset VAHAK_DEMO_PASSWORD
-  fi
 
   if [[ "${VAHAK_GENERATE_PILOT_KEY}" -eq 1 ]]; then
     info "Generating /data/pilot.key inside container (if missing)..."
@@ -498,14 +507,7 @@ else
 
   PKG_SPEC="vahak[postgres,turso]"
   if [[ -n "${REPO_ROOT}" ]]; then
-    if [[ ! -f "${REPO_ROOT}/src/vahak/dashboard/static/index.html" ]]; then
-      if command -v npm >/dev/null 2>&1 && [[ -d "${REPO_ROOT}/dashboard" ]]; then
-        info "Building dashboard static assets..."
-        (cd "${REPO_ROOT}/dashboard" && npm ci && npm run build)
-      else
-        die "Prebuilt dashboard static assets missing at ${REPO_ROOT}/src/vahak/dashboard/static/index.html."
-      fi
-    fi
+    ensure_dashboard_built "${REPO_ROOT}"
     PKG_SPEC="${REPO_ROOT}[postgres,turso]"
   fi
 
@@ -522,10 +524,6 @@ VAHAK_PUBLIC_URL=${VAHAK_PUBLIC_URL}
 VAHAK_DATABASE_URL=${VAHAK_DATABASE_URL}
 VAHAK_DATABASE_AUTH_TOKEN=${VAHAK_DATABASE_AUTH_TOKEN}
 VAHAK_DATABASE_SSL_MODE=${VAHAK_DATABASE_SSL_MODE}
-VAHAK_DEMO=${VAHAK_DEMO}
-VAHAK_LOCK_PAIRING=${VAHAK_LOCK_PAIRING}
-VAHAK_DEMO_LOGIN_EMAIL=${VAHAK_DEMO_LOGIN_EMAIL}
-VAHAK_DOCS_URL=${VAHAK_DOCS_URL}
 EOF
   )
   chmod 0600 /etc/vahak/vahak.env
@@ -555,25 +553,6 @@ EOF
   info "Configuring trusted proxies (127.0.0.1 ::1)..."
   run_vahak admin trusted-proxies 127.0.0.1 ::1
 
-  if [[ "${VAHAK_DEMO}" -eq 1 ]]; then
-    info "Ensuring read-only demo account (${VAHAK_DEMO_LOGIN_EMAIL}) exists..."
-    demo_out=""
-    if ! demo_out="$(sudo -u vahak env \
-      VAHAK_DATA_DIR=/var/lib/vahak \
-      VAHAK_DATABASE_URL="${VAHAK_DATABASE_URL}" \
-      VAHAK_DATABASE_AUTH_TOKEN="${VAHAK_DATABASE_AUTH_TOKEN}" \
-      VAHAK_DATABASE_SSL_MODE="${VAHAK_DATABASE_SSL_MODE}" \
-      VAHAK_DEMO_PASSWORD="${VAHAK_DEMO_PASSWORD}" \
-      /opt/vahak/bin/vahak admin add-demo --email "${VAHAK_DEMO_LOGIN_EMAIL}" 2>&1)"; then
-      if [[ "${demo_out}" == *"already has an account"* ]]; then
-        printf 'Demo account %s already exists; keeping existing account.\n' "${VAHAK_DEMO_LOGIN_EMAIL}"
-      else
-        die "Failed to create demo user: ${demo_out}"
-      fi
-    fi
-    unset VAHAK_DEMO_PASSWORD
-  fi
-
   if [[ "${VAHAK_GENERATE_PILOT_KEY}" -eq 1 ]]; then
     if [[ ! -f /var/lib/vahak/pilot.key ]]; then
       info "Generating /var/lib/vahak/pilot.key..."
@@ -584,21 +563,11 @@ EOF
   fi
 
   info "Installing systemd unit files..."
-  EXEC_START="/opt/vahak/bin/vahak serve --host 127.0.0.1 --port 8000"
-  if [[ "${VAHAK_DEMO}" -eq 1 ]]; then
-    EXEC_START="${EXEC_START} --demo"
-    if [[ "${VAHAK_LOCK_PAIRING}" -eq 1 ]]; then
-      EXEC_START="${EXEC_START} --lock-pairing"
-    fi
-  fi
-
   SERVICE_TMP="$(mktemp)"
   if [[ -n "${REPO_ROOT}" && -f "${REPO_ROOT}/deploy/vahak.service" ]]; then
     awk -v pub="Environment=VAHAK_PUBLIC_URL=${VAHAK_PUBLIC_URL}" \
-        -v envf="EnvironmentFile=/etc/vahak/vahak.env" \
-        -v execs="ExecStart=${EXEC_START}" '
+        -v envf="EnvironmentFile=/etc/vahak/vahak.env" '
       /^Environment=VAHAK_PUBLIC_URL=/ { print pub; print envf; next }
-      /^ExecStart=/ { print execs; next }
       { print }
     ' "${REPO_ROOT}/deploy/vahak.service" >"${SERVICE_TMP}"
   else
@@ -616,7 +585,7 @@ Environment=VAHAK_DATA_DIR=/var/lib/vahak
 Environment=VAHAK_PUBLIC_URL=${VAHAK_PUBLIC_URL}
 EnvironmentFile=/etc/vahak/vahak.env
 ExecStartPre=/opt/vahak/bin/vahak migrate
-ExecStart=${EXEC_START}
+ExecStart=/opt/vahak/bin/vahak serve --host 127.0.0.1 --port 8000
 Restart=on-failure
 RestartSec=3
 
@@ -664,6 +633,4 @@ fi
 
 info "Vahak installation complete."
 printf 'Dashboard URL: %s\n' "${VAHAK_PUBLIC_URL}"
-if [[ "${VAHAK_DEMO}" -eq 1 && "${VAHAK_LOCK_PAIRING}" -eq 0 ]]; then
-  printf 'Note: Pair your demo Vahan workers, then re-run with --lock-pairing (or VAHAK_LOCK_PAIRING=1) to lock /v1/pairing/complete.\n'
-fi
+printf 'Note: To configure public read-only demo mode manually later, see deploy/RUNBOOK.md.\n'

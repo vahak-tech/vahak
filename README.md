@@ -61,7 +61,7 @@ For Ubuntu/Debian/RHEL servers with Caddy TLS, choose between Docker Compose and
 sudo bash deploy/install.sh
 ```
 
-See [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) for `--non-interactive` environment overrides, database options, demo mode flags, and post-install verification steps.
+See [`deploy/RUNBOOK.md`](deploy/RUNBOOK.md) for `--non-interactive` environment overrides, database options, manual read-only demo mode setup, and post-install verification steps.
 
 ## Public Read-Only Demo Mode
 

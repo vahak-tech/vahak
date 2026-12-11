@@ -15,7 +15,7 @@ sudo VAHAK_DEPLOY_MODE=docker VAHAK_DOMAIN=demo.vahak.tech VAHAK_DB_MODE=sqlite 
   bash deploy/install.sh --non-interactive
 ```
 
-The installer walks through deployment mode (`docker` Compose or native `systemd`), domain & optional `/etc/caddy/Caddyfile` HTTPS configuration, database backend (`sqlite`, managed/external `postgres`, bundled Docker `postgres`, or `turso`), admin setup, optional read-only `--demo` / `--lock-pairing` configuration, and optional `pilot.key` generation without storing plaintext passwords permanently in systemd units or `.env`.
+The installer walks through deployment mode (`docker` Compose or native `systemd`), domain & optional `/etc/caddy/Caddyfile` HTTPS configuration, database backend (`sqlite`, managed/external `postgres`, bundled Docker `postgres`, or `turso`), initial admin setup, and optional `pilot.key` generation without storing plaintext passwords permanently in systemd units or `.env` (building the dashboard automatically with Node 22 if prebuilt assets are not already present). Read-only demo mode is configured manually afterward (Section 4).
 
 ## 1. The machine
 
@@ -58,14 +58,24 @@ sudo systemctl enable --now vahak vahak-backup.timer
 sudo systemctl reload caddy
 ```
 
-## 4. Read-only demo login
+## 4. Public read-only demo mode (manual)
+
+Create a dedicated read-only demo account using a **different email from your admin login**:
 
 ```sh
+# Native systemd:
 sudo -u vahak env VAHAK_DATA_DIR=/var/lib/vahak /opt/vahak/bin/vahak admin add-demo --email demo@example.org
+
+# Docker Compose:
+docker compose exec vahak vahak admin add-demo --email demo@example.org
 ```
 
-The demo login can look but not change anything. It can still see device IPs and contact
-details, so **do not share it while real devices are paired**, or pair only test devices.
+Next, pair any demo Vahan workers while pairing is still open. Once your demo Vahans are paired:
+
+- **Docker Compose:** set `VAHAK_DEMO=1`, `VAHAK_LOCK_PAIRING=1`, `VAHAK_DEMO_LOGIN_EMAIL=demo@example.org`, and optional `VAHAK_DOCS_URL=https://vahak.tech/docs` in `.env`, then run `docker compose up -d`.
+- **Native `systemd`:** set the same `VAHAK_DEMO=1`, `VAHAK_LOCK_PAIRING=1`, `VAHAK_DEMO_LOGIN_EMAIL=demo@example.org`, and `VAHAK_DOCS_URL=https://vahak.tech/docs` values in `/etc/vahak/vahak.env` (and/or `--demo --lock-pairing` on `ExecStart`), then run `sudo systemctl restart vahak`.
+
+In demo mode, unsolicited pairing requests are blocked (`403`), `/api/*` and MCP mask IPs, owner contacts, webhook/S3 endpoints, and license email for `read_only` callers, and the dashboard shows the `Demo · Read-only` badge + `Get Vahak` CTA. Even with redaction, avoid running personal/private workloads on a public demo server.
 
 ## 5. Checks before telling anyone
 
