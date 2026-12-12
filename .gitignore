@@ -14,3 +14,4 @@ src/vahak/dashboard/static/
 vahak-data/
 *.key
 .env
+demo-bundles
