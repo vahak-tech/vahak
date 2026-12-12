@@ -437,6 +437,7 @@ async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, monkeypatch,
         "list_bundles",
         "list_sources",
         "create_source",
+        "update_source",
         "create_job",
         "list_pages",
         "create_schedule",
@@ -527,6 +528,25 @@ async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, monkeypatch,
             read_only=True,
         )
         assert blocked_source["result"]["isError"] is True
+        blocked_update = await mcp.handle_message(
+            state,
+            org.id,
+            None,
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "update_source",
+                    "arguments": {
+                        "source_id": source["id"],
+                        "name": "UpdatedSrc",
+                    },
+                },
+            },
+            read_only=True,
+        )
+        assert blocked_update["result"]["isError"] is True
     _ = make_vahan, monkeypatch, setup, UUID
 
 
@@ -733,3 +753,111 @@ def test_cli_mcp_requires_pro_license(monkeypatch, config):
     cli_res = CliRunner().invoke(cli_app, ["mcp"])
     assert cli_res.exit_code == 1
     assert "MCP server requires an active Vahak Pro" in cli_res.output
+
+
+async def test_mcp_update_source(admin, state):
+    from bundle_helpers import Pilot, bundle, manifest
+
+    from vahak import signing
+
+    await _enable_pro_license(admin, state)
+    org_id = UUID((await admin.get("/api/me")).json()["org"]["id"])
+    pilot = Pilot()
+    await signing.install(state.config, pilot.public)
+
+    pkg = bundle({"script.py": "def handle(ctx, ep): pass\n"})
+    man = manifest(
+        allowed_hosts=["mcp-update.example.com"],
+        parameters_schema={"type": "object", "properties": {"max_items": {"type": "integer"}}},
+    )
+    envelope = pilot.sign(pkg, man, org=org_id)
+    up_bundle = await admin.post(
+        "/api/bundles",
+        content=pkg,
+        headers={
+            "X-Vahak-Signature": base64.b64encode(envelope.encode()).decode(),
+            "X-Vahak-Bundle-Name": "update-watcher",
+        },
+    )
+    assert up_bundle.status_code == 201, up_bundle.text
+    bundle_row = up_bundle.json()
+
+    async def call_mcp(tool_name: str, arguments: dict, req_id: int = 1):
+        resp = await admin.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        res = resp.json()["result"]
+        return res["isError"], res["content"][0]["text"]
+
+    # Create an unbundled source first.
+    is_err, created_txt = await call_mcp(
+        "create_source",
+        {
+            "name": "Original Source",
+            "base_url": "https://mcp-update.example.com/v1",
+            "store_on_server": False,
+        },
+    )
+    assert not is_err, created_txt
+    created = json.loads(created_txt)
+
+    # Setting params without a bundle is rejected.
+    is_err, err_txt = await call_mcp(
+        "update_source",
+        {"source_id": created["id"], "params": {"max_items": 3}},
+    )
+    assert is_err and "Choose a bundle" in err_txt
+
+    # Attach bundle and update core fields in one call.
+    is_err, updated_txt = await call_mcp(
+        "update_source",
+        {
+            "source_id": created["id"],
+            "name": "Updated Source",
+            "base_url": "https://mcp-update.example.com/v2",
+            "bundle_id": bundle_row["id"],
+            "params": {"max_items": 3},
+            "block_policy": "pause",
+            "store_on_server": True,
+            "target_tags": ["us-east", "eu-west"],
+            "fanout_mode": "per_tag",
+        },
+    )
+    assert not is_err, updated_txt
+    updated = json.loads(updated_txt)
+    assert updated["name"] == "Updated Source"
+    assert updated["base_url"] == "https://mcp-update.example.com/v2"
+    assert updated["block_policy"] == "pause"
+    assert updated["store_on_server"] is True
+    assert updated["target_tags"] == ["us-east", "eu-west"]
+    assert updated["fanout_mode"] == "per_tag"
+    assert updated["instruction"]["bundle_id"] == bundle_row["id"]
+    assert updated["instruction"]["params"] == {"max_items": 3}
+
+    # Update params alone on an already-bundled source.
+    is_err, params_txt = await call_mcp(
+        "update_source",
+        {"source_id": created["id"], "params": {"max_items": 10}},
+    )
+    assert not is_err, params_txt
+    params_updated = json.loads(params_txt)
+    assert params_updated["instruction"]["params"] == {"max_items": 10}
+    assert params_updated["name"] == "Updated Source"
+
+    # Reject unknown source_id and archived sources.
+    is_err, missing_txt = await call_mcp("update_source", {"source_id": str(uuid4())})
+    assert is_err and missing_txt
+
+    archived = await admin.post(f"/api/sources/{created['id']}/archive")
+    assert archived.status_code == 204
+    is_err, archived_txt = await call_mcp(
+        "update_source", {"source_id": created["id"], "name": "After Archive"}
+    )
+    assert is_err and "archived" in archived_txt.lower()

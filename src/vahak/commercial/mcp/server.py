@@ -40,6 +40,7 @@ from vahak.services import (
     jobs,
     settings,
     sinks,
+    source_state,
     storage,
     tags,
     trail,
@@ -49,6 +50,7 @@ from vahak.services.urls import check_url
 from vahak.state import AppState
 from vahak_protocol.common import BlockPolicy, StartMode, StorageMode
 from vahak_protocol.errors import ErrorCode
+from vahak_protocol.sandbox import BundleRef
 
 log = logging.getLogger("vahak.mcp")
 SUPPORTED_PROTOCOL = "2024-11-05"
@@ -84,7 +86,7 @@ TOOLS: list[dict[str, Any]] = [
                 "base_url": {"type": "string"},
                 "bundle_id": {"type": "string"},
                 "params": {"type": "object"},
-                "block_policy": {"type": "string", "enum": ["auto", "pause", "ignore"]},
+                "block_policy": {"type": "string", "enum": [p.value for p in BlockPolicy]},
                 "store_on_server": {"type": "boolean"},
                 "storage_target_id": {"type": "string"},
                 "storage_mode": {
@@ -100,6 +102,39 @@ TOOLS: list[dict[str, Any]] = [
                 "fanout_mode": {"type": "string", "enum": ["any_one", "per_tag"]},
             },
             "required": ["name", "base_url"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "update_source",
+        "description": (
+            "Update an existing data source's URL, bundle, parameters, storage, "
+            "or fan-out settings."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "source_id": {"type": "string"},
+                "name": {"type": "string"},
+                "base_url": {"type": "string"},
+                "bundle_id": {"type": "string"},
+                "params": {"type": "object"},
+                "block_policy": {"type": "string", "enum": [p.value for p in BlockPolicy]},
+                "store_on_server": {"type": "boolean"},
+                "storage_target_id": {"type": "string"},
+                "storage_mode": {
+                    "type": "string",
+                    "enum": ["reactive", "periodic", "one_time"],
+                },
+                "storage_interval": {
+                    "type": "integer",
+                    "minimum": 30,
+                    "maximum": 86400,
+                },
+                "target_tags": {"type": "array", "items": {"type": "string"}},
+                "fanout_mode": {"type": "string", "enum": ["any_one", "per_tag"]},
+            },
+            "required": ["source_id"],
             "additionalProperties": False,
         },
     },
@@ -308,6 +343,7 @@ TOOLS: list[dict[str, Any]] = [
 
 WRITE_TOOLS = {
     "create_source",
+    "update_source",
     "create_job",
     "create_schedule",
     "trigger_schedule",
@@ -409,6 +445,72 @@ def _bundle_summary(row: Bundle) -> dict[str, Any]:
     }
 
 
+def _parse_source_name(raw: Any) -> str:
+    """Validate and normalize a source name."""
+    source_name = str(raw or "").strip()
+    if not source_name or len(source_name) > 200:
+        raise ApiError(
+            ErrorCode.invalid_request,
+            "Source name must be between 1 and 200 characters.",
+        )
+    return source_name
+
+
+def _parse_storage_interval(raw: Any) -> int | None:
+    """Validate an optional periodic storage interval in seconds."""
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ApiError(ErrorCode.invalid_request, "storage_interval must be an integer.")
+    interval = int(raw)
+    if not 30 <= interval <= 86_400:
+        raise ApiError(
+            ErrorCode.invalid_request,
+            "storage_interval must be between 30 and 86400.",
+        )
+    return interval
+
+
+def _parse_optional_uuid(raw: Any, *, field_name: str) -> UUID | None:
+    """Parse an optional UUID field, treating empty strings and None as unset."""
+    if raw is None or raw == "":
+        return None
+    try:
+        return UUID(str(raw))
+    except ValueError as exc:
+        raise ApiError(ErrorCode.invalid_request, f"{field_name} must be a valid UUID.") from exc
+
+
+def _parse_params(raw: Any) -> dict[str, Any]:
+    """Validate bundle parameter overrides as a JSON object."""
+    if not isinstance(raw, dict):
+        raise ApiError(ErrorCode.invalid_request, "params must be an object.")
+    return dict(raw)
+
+
+def _parse_target_tags(raw: Any) -> list[str]:
+    """Validate and normalize source target tags."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ApiError(ErrorCode.invalid_request, "target_tags must be an array of strings.")
+    return tags.normalize_tags([str(t) for t in raw])
+
+
+async def _resolve_storage_mode(
+    session,
+    org_id: UUID,
+    *,
+    storage_target_id: UUID | None,
+    storage_mode: str | None,
+) -> str | None:
+    """Verify active storage target ownership and return the effective storage mode."""
+    if storage_target_id is None:
+        return None
+    await storage.get_active_target(session, org_id, storage_target_id)
+    return storage_mode or StorageMode.reactive.value
+
+
 async def _call_tool(
     state: AppState,
     org_id: UUID,
@@ -420,18 +522,14 @@ async def _call_tool(
     nudge: Callable[[], Awaitable[None]] | None = None,
 ) -> dict[str, Any]:
     if read_only and name in WRITE_TOOLS:
-        return _tool_text(
-            "Read-only session cannot invoke mutating tools.", is_error=True
-        )
+        return _tool_text("Read-only session cannot invoke mutating tools.", is_error=True)
 
     try:
         if name == "list_bundles":
             async with state.db.read() as session:
                 rows = list(
                     await session.scalars(
-                        owned(Bundle, org_id).order_by(
-                            Bundle.created_at.desc(), Bundle.id
-                        )
+                        owned(Bundle, org_id).order_by(Bundle.created_at.desc(), Bundle.id)
                     )
                 )
             return _tool_text({"bundles": [_bundle_summary(r) for r in rows]})
@@ -449,55 +547,33 @@ async def _call_tool(
             by_src: dict[UUID, list[SourceRateLimit]] = {}
             for r in rules:
                 by_src.setdefault(r.source_id, []).append(r)
-            return _tool_text(
-                {"sources": [views.source(s, by_src.get(s.id, [])) for s in sources]}
-            )
+            return _tool_text({"sources": [views.source(s, by_src.get(s.id, [])) for s in sources]})
 
         if name == "create_source":
-            source_name = str(args.get("name") or "").strip()
-            if not source_name or len(source_name) > 200:
-                raise ApiError(
-                    ErrorCode.invalid_request,
-                    "Source name must be between 1 and 200 characters.",
-                )
+            source_name = _parse_source_name(args.get("name"))
             base_url = check_url(str(args["base_url"]))
-            block_policy = BlockPolicy(
-                str(args.get("block_policy") or BlockPolicy.auto.value)
-            )
+            block_policy = BlockPolicy(str(args.get("block_policy") or BlockPolicy.auto.value))
             store_on_server = bool(args.get("store_on_server", True))
-            st_raw = args.get("storage_target_id")
-            st_id = UUID(str(st_raw)) if st_raw else None
+            st_id = _parse_optional_uuid(
+                args.get("storage_target_id"), field_name="storage_target_id"
+            )
             st_mode_raw = args.get("storage_mode")
             st_mode = StorageMode(str(st_mode_raw)).value if st_mode_raw else None
-            st_interval_raw = args.get("storage_interval")
-            st_interval = int(st_interval_raw) if st_interval_raw is not None else None
-            if st_interval is not None and not 30 <= st_interval <= 86_400:
-                raise ApiError(
-                    ErrorCode.invalid_request,
-                    "storage_interval must be between 30 and 86400.",
-                )
-            src_tags = tags.normalize_tags(
-                [str(t) for t in args["target_tags"]]
-                if args.get("target_tags") is not None
-                else []
-            )
+            st_interval = _parse_storage_interval(args.get("storage_interval"))
+            src_tags = _parse_target_tags(args.get("target_tags"))
             fanout = tags.normalize_fanout_mode(args.get("fanout_mode"))
-            bundle_raw = args.get("bundle_id")
-            bundle_id = UUID(str(bundle_raw)) if bundle_raw else None
-            params = args.get("params")
-            if params is not None and not isinstance(params, dict):
-                raise ApiError(ErrorCode.invalid_request, "params must be an object.")
+            bundle_id = _parse_optional_uuid(args.get("bundle_id"), field_name="bundle_id")
+            params = _parse_params(args["params"]) if args.get("params") is not None else None
             if bundle_id is None and params is not None:
-                raise ApiError(
-                    ErrorCode.conflict, "Choose a bundle before setting its parameters."
-                )
+                raise ApiError(ErrorCode.conflict, "Choose a bundle before setting its parameters.")
 
             async with state.db.write() as session:
-                if st_id is not None:
-                    await storage.get_active_target(session, org_id, st_id)
-                    effective_mode = st_mode or StorageMode.reactive.value
-                else:
-                    effective_mode = None
+                effective_mode = await _resolve_storage_mode(
+                    session,
+                    org_id,
+                    storage_target_id=st_id,
+                    storage_mode=st_mode,
+                )
                 bundle: Bundle | None = None
                 if bundle_id is not None:
                     bundle = await get_owned(session, Bundle, org_id, bundle_id)
@@ -514,7 +590,7 @@ async def _call_tool(
                     fanout_mode=fanout,
                 )
                 if bundle is not None:
-                    bundles.link_source(row, bundle, dict(params or {}))
+                    bundles.link_source(row, bundle, params or {})
                 session.add(row)
                 await session.flush()
                 trail.record(
@@ -531,6 +607,103 @@ async def _call_tool(
             state.hub.publish(org_id, "source", row.id)
             return _tool_text(view)
 
+        if name == "update_source":
+            source_id = _parse_optional_uuid(args.get("source_id"), field_name="source_id")
+            if source_id is None:
+                raise ApiError(ErrorCode.invalid_request, "source_id is required.")
+            new_name = _parse_source_name(args["name"]) if "name" in args else None
+            new_url = check_url(str(args["base_url"])) if "base_url" in args else None
+            new_policy = (
+                BlockPolicy(str(args["block_policy"])).value if "block_policy" in args else None
+            )
+            if "store_on_server" in args and not isinstance(args["store_on_server"], bool):
+                raise ApiError(ErrorCode.invalid_request, "store_on_server must be a boolean.")
+            has_storage_target = "storage_target_id" in args
+            new_st_id = (
+                _parse_optional_uuid(args["storage_target_id"], field_name="storage_target_id")
+                if has_storage_target
+                else None
+            )
+            has_storage_mode = "storage_mode" in args
+            new_st_mode = (
+                StorageMode(str(args["storage_mode"])).value
+                if has_storage_mode and args["storage_mode"] not in (None, "")
+                else None
+            )
+            has_storage_interval = "storage_interval" in args
+            new_st_interval = (
+                _parse_storage_interval(args["storage_interval"]) if has_storage_interval else None
+            )
+            has_tags = "target_tags" in args
+            new_tags = _parse_target_tags(args["target_tags"]) if has_tags else None
+            new_fanout = (
+                tags.normalize_fanout_mode(args["fanout_mode"]) if "fanout_mode" in args else None
+            )
+            bundle_id = _parse_optional_uuid(args.get("bundle_id"), field_name="bundle_id")
+            has_params = "params" in args and args["params"] is not None
+            new_params = _parse_params(args["params"]) if has_params else None
+
+            async with state.db.write() as session:
+                row = await get_owned(session, Source, org_id, source_id)
+                if row.archived_at is not None:
+                    raise ApiError(ErrorCode.conflict, "Cannot update an archived source.")
+                if new_name is not None:
+                    row.name = new_name
+                if new_url is not None:
+                    row.base_url = new_url
+                if new_policy is not None:
+                    row.block_policy = new_policy
+                if "store_on_server" in args:
+                    row.store_on_server = args["store_on_server"]
+                if has_tags and new_tags is not None:
+                    row.target_tags = new_tags
+                if new_fanout is not None:
+                    row.fanout_mode = new_fanout
+                if has_storage_target:
+                    row.storage_target_id = new_st_id
+                    if new_st_id is None:
+                        row.storage_mode = None
+                if has_storage_mode:
+                    row.storage_mode = new_st_mode
+                if has_storage_interval:
+                    row.storage_interval = new_st_interval
+                row.storage_mode = await _resolve_storage_mode(
+                    session,
+                    org_id,
+                    storage_target_id=row.storage_target_id,
+                    storage_mode=row.storage_mode,
+                )
+                if bundle_id is not None:
+                    bundle = await get_owned(session, Bundle, org_id, bundle_id)
+                    existing_params = (row.instruction or {}).get("params", {})
+                    bundles.link_source(
+                        row, bundle, new_params if new_params is not None else existing_params
+                    )
+                elif new_params is not None:
+                    if row.instruction is None:
+                        raise ApiError(
+                            ErrorCode.conflict,
+                            "Choose a bundle before setting its parameters.",
+                        )
+                    ref = BundleRef.model_validate(row.instruction)
+                    row.instruction = ref.model_copy(update={"params": new_params}).model_dump(
+                        mode="json"
+                    )
+                trail.record(
+                    session,
+                    org_id,
+                    "source_updated",
+                    actor_type="user" if user_id else "system",
+                    actor_id=user_id,
+                    object_type="source",
+                    object_id=row.id,
+                    via="mcp",
+                )
+                rules = await source_state.source_rules(session, org_id, row.id)
+                view = views.source(row, rules)
+            state.hub.publish(org_id, "source", row.id)
+            return _tool_text(view)
+
         if name == "list_jobs":
             limit = min(max(int(args.get("limit", 50)), 1), 200)
             async with state.db.read() as session:
@@ -544,9 +717,7 @@ async def _call_tool(
                         q.order_by(Job.created_at.desc(), Job.id.desc()).limit(limit)
                     )
                 )
-                src_names = {
-                    s.id: s.name for s in await session.scalars(owned(Source, org_id))
-                }
+                src_names = {s.id: s.name for s in await session.scalars(owned(Source, org_id))}
                 items = [
                     views.job(
                         r,
@@ -611,11 +782,7 @@ async def _call_tool(
                 if "target_tags" in args and args["target_tags"] is not None
                 else None
             )
-            fanout_mode = (
-                str(args["fanout_mode"])
-                if args.get("fanout_mode") is not None
-                else None
-            )
+            fanout_mode = str(args["fanout_mode"]) if args.get("fanout_mode") is not None else None
             fmt = args.get("on_complete_export_format")
             tgt_raw = args.get("on_complete_storage_target_id")
             tgt_id = UUID(str(tgt_raw)) if tgt_raw else None
@@ -664,9 +831,7 @@ async def _call_tool(
                     object_id=row.id,
                     via="mcp",
                 )
-                view = views.job(
-                    row, src.name, await jobs.counts(session, org_id, row.id)
-                )
+                view = views.job(row, src.name, await jobs.counts(session, org_id, row.id))
             state.hub.publish(org_id, "job", row.id)
             if start and nudge is not None:
                 await nudge()
@@ -681,9 +846,9 @@ async def _call_tool(
                     q = q.where(Page.job_id == UUID(str(args["job_id"])))
                 if args.get("source_id"):
                     sid = UUID(str(args["source_id"]))
-                    q = q.join(
-                        Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)
-                    ).where(Job.source_id == sid)
+                    q = q.join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)).where(
+                        Job.source_id == sid
+                    )
                 if args.get("changed_only"):
                     q = q.where(Page.changed.is_(True))
                 rows = list(
@@ -696,14 +861,10 @@ async def _call_tool(
                 copies: dict[UUID, list[PageCopy]] = {}
                 if rows:
                     for c in await session.scalars(
-                        owned(PageCopy, org_id).where(
-                            PageCopy.page_id.in_([r.id for r in rows])
-                        )
+                        owned(PageCopy, org_id).where(PageCopy.page_id.in_([r.id for r in rows]))
                     ):
                         copies.setdefault(c.page_id, []).append(c)
-            return _tool_text(
-                {"pages": [views.page(r, copies.get(r.id, [])) for r in rows]}
-            )
+            return _tool_text({"pages": [views.page(r, copies.get(r.id, [])) for r in rows]})
 
         if name == "get_page_content":
             page_id = UUID(str(args["page_id"]))
@@ -736,18 +897,12 @@ async def _call_tool(
                 q = owned(JobSchedule, org_id)
                 if args.get("source_id"):
                     q = q.where(JobSchedule.source_id == UUID(str(args["source_id"])))
-                rows = list(
-                    await session.scalars(q.order_by(JobSchedule.created_at.desc()))
-                )
-                src_names = {
-                    s.id: s.name for s in await session.scalars(owned(Source, org_id))
-                }
+                rows = list(await session.scalars(q.order_by(JobSchedule.created_at.desc())))
+                src_names = {s.id: s.name for s in await session.scalars(owned(Source, org_id))}
             return _tool_text(
                 {
                     "schedules": [
-                        views.schedule(
-                            r, src_names.get(r.source_id, ""), read_only=read_only
-                        )
+                        views.schedule(r, src_names.get(r.source_id, ""), read_only=read_only)
                         for r in rows
                     ]
                 }
@@ -803,9 +958,7 @@ async def _call_tool(
                 )
                 assert job is not None
                 src = await get_owned(session, Source, org_id, sched.source_id)
-                view = views.job(
-                    job, src.name, await jobs.counts(session, org_id, job.id)
-                )
+                view = views.job(job, src.name, await jobs.counts(session, org_id, job.id))
             state.wake_scheduler()
             state.hub.publish(org_id, "job", job.id)
             if nudge is not None:
@@ -853,9 +1006,7 @@ async def _call_tool(
                     user_id=user_id,
                     fmt=str(args["format"]),
                     job_id=UUID(str(args["job_id"])) if args.get("job_id") else None,
-                    source_id=(
-                        UUID(str(args["source_id"])) if args.get("source_id") else None
-                    ),
+                    source_id=(UUID(str(args["source_id"])) if args.get("source_id") else None),
                     storage_target_id=(
                         UUID(str(args["storage_target_id"]))
                         if args.get("storage_target_id")
@@ -884,15 +1035,13 @@ async def _call_tool(
                 if args.get("job_id"):
                     q = q.where(Page.job_id == UUID(str(args["job_id"])))
                 if args.get("source_id"):
-                    q = q.join(
-                        Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)
-                    ).where(Job.source_id == UUID(str(args["source_id"])))
+                    q = q.join(Job, (Job.org_id == Page.org_id) & (Job.id == Page.job_id)).where(
+                        Job.source_id == UUID(str(args["source_id"]))
+                    )
                 if args.get("url_contains"):
                     q = q.where(Page.url.contains(str(args["url_contains"])))
                 if args.get("required_tag"):
-                    q = q.where(
-                        Page.required_tag == str(args["required_tag"]).strip().lower()
-                    )
+                    q = q.where(Page.required_tag == str(args["required_tag"]).strip().lower())
                 if "changed" in args and args["changed"] is not None:
                     q = q.where(Page.changed.is_(bool(args["changed"])))
                 rows = list(
@@ -998,9 +1147,7 @@ async def handle_message(
                     src = await get_owned(session, Source, org_id, sid)
                     rules = list(
                         await session.scalars(
-                            owned(SourceRateLimit, org_id).where(
-                                SourceRateLimit.source_id == sid
-                            )
+                            owned(SourceRateLimit, org_id).where(SourceRateLimit.source_id == sid)
                         )
                     )
                 text = _to_json(views.source(src, rules))
@@ -1031,9 +1178,7 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
                     "MCP server requires an active Vahak Pro, Team, or Enterprise license "
                     f"(current: {ent.edition}, {ent.status})."
                 )
-            target_org = org_id or UUID(
-                await settings.get(session, settings.DEFAULT_ORG_ID)
-            )
+            target_org = org_id or UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -1049,16 +1194,10 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
                     try:
                         resp = await handle_message(state, target_org, None, msg)
                     except Exception as exc:
-                        log.exception(
-                            "Unhandled MCP error handling %s", msg.get("method")
-                        )
-                        resp = _rpc_error(
-                            msg.get("id"), -32603, f"Internal error: {exc}"
-                        )
+                        log.exception("Unhandled MCP error handling %s", msg.get("method"))
+                        resp = _rpc_error(msg.get("id"), -32603, f"Internal error: {exc}")
             if resp is not None:
-                sys.stdout.write(
-                    json.dumps(resp, default=_json_default, ensure_ascii=True) + "\n"
-                )
+                sys.stdout.write(json.dumps(resp, default=_json_default, ensure_ascii=True) + "\n")
                 sys.stdout.flush()
     finally:
         await state.db.dispose()

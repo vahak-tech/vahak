@@ -22,6 +22,7 @@ const MCP_TOOLS = [
   "list_bundles",
   "list_sources",
   "create_source",
+  "update_source",
   "list_jobs",
   "get_job",
   "create_job",
