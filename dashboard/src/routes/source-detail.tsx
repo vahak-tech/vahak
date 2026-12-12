@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Plus, Rss, Trash2, X } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
+import { JobRowIdentity } from "@/components/app/job-identity";
 import { ErrorState, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { mergeUrlLines, SeedImporterDialog } from "@/components/app/seed-importer";
 import {
@@ -259,10 +260,8 @@ export function SourceDetail() {
             <TableBody>
               {jobs.slice(0, 10).map((job) => (
                 <TableRow key={job.id}>
-                  <TableCell>
-                    <Link to={`/jobs/${job.id}`} className="underline underline-offset-4">
-                      {plural(Object.values(job.counts).reduce((a, b) => a + b, 0), "page")}
-                    </Link>
+                  <TableCell className="whitespace-normal">
+                    <JobRowIdentity job={job} />
                   </TableCell>
                   <TableCell>
                     <StatusBadge value={job.status} />
@@ -1011,6 +1010,7 @@ function SourceChangeLogSection({ sourceId }: { sourceId: string }) {
 
 function StartJobSection({ source, targets }: { source: Source; targets: StorageTarget[] }) {
   const navigate = useNavigate();
+  const [jobName, setJobName] = useState("");
   const [text, setText] = useState("");
   const [paramsText, setParamsText] = useState("");
   const [exportFmt, setExportFmt] = useState<string>("none");
@@ -1054,6 +1054,7 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
           source_id: source.id,
           urls,
           start: now,
+          ...(jobName.trim() ? { name: jobName.trim() } : {}),
           ...(parameters ? { parameters } : {}),
           ...(exportFmt !== "none"
             ? {
@@ -1094,6 +1095,19 @@ function StartJobSection({ source, targets }: { source: Source; targets: Storage
       }
     >
       <form onSubmit={submit} className="grid max-w-2xl gap-3">
+        <div className="flex flex-col gap-1.5">
+          <Label htmlFor="job-name" className="text-xs text-muted-foreground">
+            Job name (optional)
+          </Label>
+          <Input
+            id="job-name"
+            value={jobName}
+            onChange={(e) => setJobName(e.target.value)}
+            placeholder={`e.g. ${source.name} seed crawl`}
+            maxLength={200}
+            disabled={!source.instruction}
+          />
+        </div>
         <Textarea
           aria-label="Pages to fetch, one address per line"
           value={text}

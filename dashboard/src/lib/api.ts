@@ -93,7 +93,10 @@ export type Job = {
   id: string;
   source_id: string;
   source_name: string;
+  name: string | null;
+  auto_follow_up?: boolean;
   parent_job_id: string | null;
+  follow_up_job_id?: string | null;
   start_mode: "after_endpoints" | "as_they_arrive";
   parameters?: Record<string, unknown>;
   schedule_id?: string | null;
@@ -106,6 +109,9 @@ export type Job = {
   fanout_mode?: "any_one" | "per_tag";
   status: string;
   counts: Record<string, number>;
+  discovered_count?: number;
+  requests_count?: number;
+  first_target_url?: string | null;
   total_pages: number;
   total_failed_urls: number;
   has_instruction: boolean;
@@ -114,6 +120,15 @@ export type Job = {
   started_at: string | null;
   finished_at: string | null;
   created_at: string;
+};
+
+export type DiscoveredLink = {
+  id: string;
+  url: string;
+  discovered_from_url: string | null;
+  source_attempt_id: string | null;
+  created_at: string;
+  already_seen_in_chain: boolean;
 };
 
 export type Target = {
@@ -158,7 +173,11 @@ export type DeviceHeartbeat = {
   active_job_id: string | null;
 };
 
-export type JobDetail = Job & { targets: Target[]; attempts: Attempt[] };
+export type JobDetail = Job & {
+  targets: Target[];
+  attempts: Attempt[];
+  discovered_links?: DiscoveredLink[];
+};
 
 export type PageCopy = {
   id: string;

@@ -2,6 +2,7 @@
 
 import hashlib
 from datetime import timedelta
+from uuid import UUID
 
 from vahak.ids import utcnow
 from vahak.models import (
@@ -255,7 +256,17 @@ def source(row: Source, rules: list[SourceRateLimit]) -> dict:
     }
 
 
-def job(row: Job, source_name: str, counts: dict[str, int], *, read_only: bool = False) -> dict:
+def job(
+    row: Job,
+    source_name: str,
+    counts: dict[str, int],
+    *,
+    read_only: bool = False,
+    discovered_count: int = 0,
+    requests_count: int = 0,
+    first_target_url: str | None = None,
+    follow_up_job_id: UUID | None = None,
+) -> dict:
     # A reopened job keeps its first finished_at in the database, but is not finished.
     ended = row.status in jobs.TERMINAL
     return {
@@ -263,6 +274,8 @@ def job(row: Job, source_name: str, counts: dict[str, int], *, read_only: bool =
             row,
             "id",
             "source_id",
+            "name",
+            "auto_follow_up",
             "status",
             "start_mode",
             "queued_at",
@@ -282,10 +295,14 @@ def job(row: Job, source_name: str, counts: dict[str, int], *, read_only: bool =
         ),
         "on_complete_webhook_url": _mask_url(row.on_complete_webhook_url, read_only=read_only),
         "parent_job_id": str(row.parent_job_id) if row.parent_job_id else None,
+        "follow_up_job_id": str(follow_up_job_id) if follow_up_job_id else None,
         "finished_at": row.finished_at if ended else None,
         "has_instruction": row.instruction is not None,
         "source_name": source_name,
         "counts": counts,
+        "discovered_count": discovered_count,
+        "requests_count": requests_count,
+        "first_target_url": first_target_url,
     }
 
 

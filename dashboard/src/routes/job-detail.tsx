@@ -1,7 +1,7 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
 import { download, downloadBlob, toCsv } from "@/lib/download";
-import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Pause, Play, Plus, RotateCcw, Square, Trash2, UploadCloud } from "lucide-react";
+import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Pause, Pencil, Play, Plus, RotateCcw, Square, Trash2, UploadCloud } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, Figure, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import {
@@ -21,6 +21,7 @@ import {
 import { StatusBadge } from "@/components/app/status";
 import { CountBar, PaceRibbon } from "@/components/app/visuals";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -31,6 +32,9 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
@@ -42,12 +46,14 @@ import {
   fieldProblems,
   type Attempt,
   type Device,
+  type DiscoveredLink,
   type ExportRecord,
   type HostState,
   type Job,
   type JobDetail as JobDetailData,
   type PageRecord,
   type PurgeRecord,
+  type Source,
   type Target,
 } from "@/lib/api";
 import { meaningOf } from "@/lib/meanings";
@@ -55,7 +61,7 @@ import { isType, useQuery } from "@/lib/query";
 import { toast } from "@/lib/toast";
 import { absolute, attemptMs, bytes, duration, hostOf, plural, shortHash, words } from "@/lib/utils";
 
-type Pane = "targets" | "attempts" | "pages";
+type Pane = "targets" | "attempts" | "pages" | "discovered";
 type TargetFilter = "all" | "pending" | "running" | "succeeded" | "failed" | "blocked" | "ignored";
 
 const ENDED = ["completed", "partially_completed", "aborted"];
@@ -66,6 +72,7 @@ export function JobDetail() {
   const [pane, setPane] = useState<Pane>("targets");
   const [aborting, setAborting] = useState(false);
   const [adding, setAdding] = useState(false);
+  const [renaming, setRenaming] = useState(false);
   const { busy, run } = useAction();
 
   const { data, error, loading, reload } = useQuery(
@@ -124,21 +131,44 @@ export function JobDetail() {
   const waitingOn = hosts.filter((h) => hostsInJob.has(h.host));
   const stalled = (job.status === "queued" || job.status === "running") && pending > 0 && usable.length === 0;
   const live = ["queued", "running"].includes(job.status);
+  const hasUnresolvedError = job.status !== "completed" && (failed > 0 || blocked > 0);
+  const discoveredCount = job.discovered_count ?? job.discovered_links?.length ?? 0;
 
   return (
     <>
       <PageHeader
         back={back}
         title={
-          <span className="flex flex-wrap items-center gap-3">
-            <Link to={`/sources/${job.source_id}`} className="underline-offset-4 hover:underline">
-              {job.source_name}
-            </Link>
+          <span className="flex flex-wrap items-center gap-2.5">
+            <span>{job.name?.trim() || job.source_name}</span>
             <StatusBadge value={job.status} />
+            {job.parent_job_id && (
+              <Badge variant="secondary" className="gap-1 font-normal">
+                <span>Follow-up</span>
+                <Link to={`/jobs/${job.parent_job_id}`} className="mono underline underline-offset-2">
+                  ← #{job.parent_job_id.slice(0, 8)}
+                </Link>
+              </Badge>
+            )}
+            <Button
+              type="button"
+              variant="ghost"
+              size="icon-xs"
+              aria-label="Rename job"
+              title="Rename job"
+              onClick={() => setRenaming(true)}
+            >
+              <Pencil className="size-3.5" />
+            </Button>
           </span>
         }
         description={
           <>
+            <Link to={`/sources/${job.source_id}`} className="font-medium text-foreground underline-offset-4 hover:underline">
+              {job.source_name}
+            </Link>
+            <span className="mono ml-2 text-xs">#{job.id.slice(0, 8)}</span>
+            {" · "}
             Created <Ago value={job.created_at} />
             {job.started_at && (
               <>
@@ -150,20 +180,11 @@ export function JobDetail() {
                 , ended <Ago value={job.finished_at} />
               </>
             )}
-            <span className="mono ml-2 text-xs">{job.id.slice(0, 8)}</span>
-            {job.parent_job_id && (
-              <span className="ml-2 text-xs">
-                · follow-up to{" "}
-                <Link to={`/jobs/${job.parent_job_id}`} className="underline underline-offset-4">
-                  {job.parent_job_id.slice(0, 8)}
-                </Link>
-              </span>
-            )}
             {followUp && (
               <span className="ml-2 text-xs">
-                · follow-up job:{" "}
+                · child follow-up:{" "}
                 <Link to={`/jobs/${followUp.id}`} className="underline underline-offset-4">
-                  {followUp.id.slice(0, 8)} ({words(followUp.status)})
+                  {followUp.name?.trim() || `#${followUp.id.slice(0, 8)}`} ({words(followUp.status)})
                 </Link>
               </span>
             )}
@@ -213,7 +234,7 @@ export function JobDetail() {
       />
 
       <div className="mb-6 flex flex-col gap-3">
-        {job.last_error && (
+        {job.last_error && hasUnresolvedError && (
           <Alert variant="bad">
             <AlertTriangle />
             <AlertTitle>{words(job.last_error)}</AlertTitle>
@@ -304,6 +325,7 @@ export function JobDetail() {
               <TabsTrigger value="targets">Pages {job.targets.length.toLocaleString()}</TabsTrigger>
               <TabsTrigger value="attempts">Requests {job.attempts.length.toLocaleString()}</TabsTrigger>
               <TabsTrigger value="pages">Fetched {job.total_pages.toLocaleString()}</TabsTrigger>
+              <TabsTrigger value="discovered">Discovered {discoveredCount.toLocaleString()}</TabsTrigger>
             </TabsList>
           </Tabs>
         }
@@ -313,6 +335,13 @@ export function JobDetail() {
         )}
         {pane === "attempts" && <Attempts attempts={job.attempts} />}
         {pane === "pages" && <Pages jobId={job.id} />}
+        {pane === "discovered" && (
+          <DiscoveredLinks
+            job={job}
+            followUp={followUp}
+            onCreated={(nextId) => navigate(`/jobs/${nextId}`)}
+          />
+        )}
       </Section>
 
       <Confirm
@@ -329,6 +358,7 @@ export function JobDetail() {
         be. Pages already fetched stay.
       </Confirm>
       <AddPages jobId={job.id} open={adding} onOpenChange={setAdding} onAdded={reload} />
+      <RenameJobDialog job={job} open={renaming} onOpenChange={setRenaming} onSaved={reload} />
     </>
   );
 }
@@ -1019,6 +1049,410 @@ function AddPages({
         <DialogFooter>
           <Button disabled={busy || urls.length === 0} onClick={submit}>
             Add {plural(urls.length, "page")}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function RenameJobDialog({
+  job,
+  open,
+  onOpenChange,
+  onSaved,
+}: {
+  job: JobDetailData;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  onSaved: () => void;
+}) {
+  const [name, setName] = useState(job.name ?? "");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) setName(job.name ?? "");
+  }, [open, job.name]);
+
+  async function save() {
+    setBusy(true);
+    try {
+      await api("PATCH", `/jobs/${job.id}`, { name: name.trim() || null });
+      toast.done("Job name updated.");
+      onSaved();
+      onOpenChange(false);
+    } catch (problem) {
+      toast.fail(errorText(problem));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle>Rename job</DialogTitle>
+          <DialogDescription>Give this job a memorable label, or leave blank to use the source name.</DialogDescription>
+        </DialogHeader>
+        <Input
+          aria-label="Job name"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder={`${job.source_name} #${job.id.slice(0, 8)}`}
+          maxLength={200}
+          autoFocus
+        />
+        <DialogFooter>
+          <Button variant="outline" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button disabled={busy} onClick={save}>
+            Save
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function DiscoveredLinks({
+  job,
+  followUp,
+  onCreated,
+}: {
+  job: JobDetailData;
+  followUp: Job | null;
+  onCreated: (jobId: string) => void;
+}) {
+  const links = job.discovered_links ?? [];
+  const [picked, setPicked] = useState<Set<string>>(() => new Set(links.filter((l) => !l.already_seen_in_chain).map((l) => l.url)));
+  const seenIdsRef = useRef<Set<string>>(new Set(links.map((l) => l.id)));
+  const lastJobIdRef = useRef<string>(job.id);
+  const [dialogMode, setDialogMode] = useState<"follow_up" | "standalone" | null>(null);
+
+  useEffect(() => {
+    if (lastJobIdRef.current !== job.id) {
+      lastJobIdRef.current = job.id;
+      seenIdsRef.current = new Set(links.map((l) => l.id));
+      setPicked(new Set(links.filter((l) => !l.already_seen_in_chain).map((l) => l.url)));
+      return;
+    }
+    const newlyArrived = links.filter((l) => !seenIdsRef.current.has(l.id));
+    if (newlyArrived.length > 0) {
+      for (const item of newlyArrived) seenIdsRef.current.add(item.id);
+      setPicked((prev) => {
+        const next = new Set(prev);
+        for (const item of newlyArrived) {
+          if (!item.already_seen_in_chain) next.add(item.url);
+        }
+        return next;
+      });
+    }
+  }, [job.id, links]);
+
+  const unseen = useMemo(() => links.filter((l) => !l.already_seen_in_chain), [links]);
+  const selectedUrls = useMemo(() => links.filter((l) => picked.has(l.url)).map((l) => l.url), [links, picked]);
+  const followUpLocked = Boolean(followUp && followUp.status !== "prepared");
+
+  const toggle = (url: string, on: boolean) =>
+    setPicked((prev) => {
+      const next = new Set(prev);
+      if (on) next.add(url);
+      else next.delete(url);
+      return next;
+    });
+
+  if (links.length === 0) {
+    return (
+      <p className="text-sm text-muted-foreground">
+        No discovered links recorded yet. When a script calls <code className="font-mono text-xs">ctx.endpoints(...)</code>, discovered URLs appear here for review.
+      </p>
+    );
+  }
+
+  return (
+    <>
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+          <span>
+            {links.length.toLocaleString()} discovered ({unseen.length.toLocaleString()} new,{" "}
+            {(links.length - unseen.length).toLocaleString()} already seen in chain)
+          </span>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setPicked(new Set(unseen.map((l) => l.url)))}>
+            Select new
+          </Button>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setPicked(new Set(links.map((l) => l.url)))}>
+            Select all
+          </Button>
+          <Button type="button" variant="ghost" size="xs" onClick={() => setPicked(new Set())}>
+            Clear
+          </Button>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <WriteButton
+            variant="outline"
+            size="sm"
+            disabled={selectedUrls.length === 0 || followUpLocked}
+            title={followUpLocked ? "This job already has an active or completed follow-up child job. Use Create new job instead." : undefined}
+            onClick={() => setDialogMode("follow_up")}
+          >
+            <Plus className="size-3.5" /> Create follow-up job ({selectedUrls.length})
+          </WriteButton>
+          <WriteButton
+            size="sm"
+            disabled={selectedUrls.length === 0}
+            onClick={() => setDialogMode("standalone")}
+          >
+            <Plus className="size-3.5" /> Create new job ({selectedUrls.length})
+          </WriteButton>
+        </div>
+      </div>
+
+      {followUpLocked && followUp && (
+        <p className="mb-3 text-xs text-muted-foreground">
+          Follow-up child{" "}
+          <Link to={`/jobs/${followUp.id}`} className="underline underline-offset-4">
+            {followUp.name?.trim() || `#${followUp.id.slice(0, 8)}`}
+          </Link>{" "}
+          already exists for this job. You can still launch standalone jobs from any selection with <strong>Create new job</strong>.
+        </p>
+      )}
+
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead className="w-8" />
+            <TableHead>Discovered URL</TableHead>
+            <TableHead>Chain status</TableHead>
+            <TableHead>Found on</TableHead>
+            <TableHead>Discovered</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {links.map((link: DiscoveredLink) => (
+            <TableRow key={link.id}>
+              <TableCell>
+                <Checkbox
+                  aria-label={`Select ${link.url}`}
+                  checked={picked.has(link.url)}
+                  onCheckedChange={(v) => toggle(link.url, Boolean(v))}
+                />
+              </TableCell>
+              <TableCell className="max-w-md">
+                <a
+                  href={link.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="block truncate font-mono text-xs underline-offset-4 hover:underline"
+                  title={link.url}
+                >
+                  {link.url}
+                </a>
+              </TableCell>
+              <TableCell>
+                {link.already_seen_in_chain ? (
+                  <Badge variant="outline" className="font-normal text-muted-foreground">
+                    Already in job chain
+                  </Badge>
+                ) : (
+                  <Badge variant="secondary" className="font-normal">
+                    New
+                  </Badge>
+                )}
+              </TableCell>
+              <TableCell className="max-w-xs">
+                {link.discovered_from_url ? (
+                  <span className="block truncate text-xs text-muted-foreground" title={link.discovered_from_url}>
+                    {link.discovered_from_url}
+                  </span>
+                ) : (
+                  "—"
+                )}
+                {link.source_attempt_id && (
+                  <span className="mono text-[11px] text-muted-foreground">
+                    attempt #{link.source_attempt_id.slice(0, 8)}
+                  </span>
+                )}
+              </TableCell>
+              <TableCell>
+                <Ago value={link.created_at} />
+              </TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+
+      <CreateJobFromDiscoveredDialog
+        job={job}
+        mode={dialogMode}
+        urls={selectedUrls}
+        onClose={() => setDialogMode(null)}
+        onCreated={onCreated}
+      />
+    </>
+  );
+}
+
+function CreateJobFromDiscoveredDialog({
+  job,
+  mode,
+  urls,
+  onClose,
+  onCreated,
+}: {
+  job: JobDetailData;
+  mode: "follow_up" | "standalone" | null;
+  urls: string[];
+  onClose: () => void;
+  onCreated: (jobId: string) => void;
+}) {
+  const open = mode !== null;
+  const isFollowUp = mode === "follow_up";
+  const [name, setName] = useState("");
+  const [sourceId, setSourceId] = useState(job.source_id);
+  const [sources, setSources] = useState<Source[]>([]);
+  const [startNow, setStartNow] = useState(true);
+  const [paramsText, setParamsText] = useState("");
+  const [problems, setProblems] = useState<string[]>([]);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setName("");
+    setSourceId(job.source_id);
+    setStartNow(true);
+    setParamsText(job.parameters && Object.keys(job.parameters).length > 0 ? JSON.stringify(job.parameters, null, 2) : "");
+    setProblems([]);
+    if (mode === "standalone") {
+      void api<{ sources: Source[] }>("GET", "/sources")
+        .then((res) => setSources(res.sources.filter((s) => !s.archived_at && s.instruction !== null)))
+        .catch(() => {});
+    }
+  }, [open, mode, job.source_id, job.parameters]);
+
+  async function submit() {
+    setProblems([]);
+    let parameters: Record<string, unknown> | undefined;
+    if (paramsText.trim()) {
+      try {
+        const parsed = JSON.parse(paramsText);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          setProblems(["Parameters must be a JSON object."]);
+          return;
+        }
+        parameters = parsed as Record<string, unknown>;
+      } catch {
+        setProblems(["Parameters must be valid JSON."]);
+        return;
+      }
+    }
+    setBusy(true);
+    try {
+      const created = await api<Job>("POST", "/jobs", {
+        source_id: isFollowUp ? job.source_id : sourceId,
+        urls,
+        start: startNow,
+        ...(name.trim() ? { name: name.trim() } : {}),
+        ...(isFollowUp ? { parent_job_id: job.id } : {}),
+        ...(parameters ? { parameters } : {}),
+      });
+      toast.done(startNow ? "Job started." : "Job created in prepared state.");
+      onClose();
+      onCreated(created.id);
+    } catch (problem) {
+      const fields = fieldProblems(problem);
+      setProblems(fields.length ? fields : [errorText(problem)]);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const sourceItems = Object.fromEntries(sources.map((s) => [s.id, s.name]));
+
+  return (
+    <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{isFollowUp ? "Create follow-up job" : "Create new job"}</DialogTitle>
+          <DialogDescription>
+            {isFollowUp
+              ? `Launch a child follow-up job linked to ${job.name?.trim() || `#${job.id.slice(0, 8)}`} with ${plural(urls.length, "URL")}.`
+              : `Launch a standalone job with ${plural(urls.length, "URL")}.`}
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="grid gap-3">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="discovered-job-name" className="text-xs text-muted-foreground">
+              Job name (optional)
+            </Label>
+            <Input
+              id="discovered-job-name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              placeholder={isFollowUp ? `${job.name?.trim() || job.source_name} follow-up` : `${job.source_name} batch`}
+              maxLength={200}
+              autoFocus
+            />
+          </div>
+
+          {!isFollowUp && sources.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="discovered-job-source" className="text-xs text-muted-foreground">
+                Source / script bundle
+              </Label>
+              <Select
+                items={sourceItems}
+                value={sourceId}
+                onValueChange={(v) => v && setSourceId(v as string)}
+              >
+                <SelectTrigger id="discovered-job-source" className="h-8 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {sources.map((s) => (
+                    <SelectItem key={s.id} value={s.id}>
+                      {s.name}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="discovered-job-params" className="text-xs text-muted-foreground">
+              Run parameter overrides (optional JSON, e.g. {"{\"max_links\": 0}"} for one hop)
+            </Label>
+            <Textarea
+              id="discovered-job-params"
+              value={paramsText}
+              onChange={(e) => setParamsText(e.target.value)}
+              placeholder='{"max_links": 0}'
+              spellCheck={false}
+              className="min-h-20 font-mono text-xs"
+            />
+          </div>
+
+          <label className="flex items-center gap-2 text-sm">
+            <Checkbox checked={startNow} onCheckedChange={(v) => setStartNow(Boolean(v))} />
+            Start right away
+          </label>
+
+          {problems.map((p) => (
+            <p key={p} role="alert" className="text-sm text-bad">
+              {p}
+            </p>
+          ))}
+        </div>
+
+        <DialogFooter>
+          <Button variant="outline" onClick={onClose}>
+            Cancel
+          </Button>
+          <Button disabled={busy || urls.length === 0} onClick={submit}>
+            {isFollowUp ? "Create follow-up job" : "Create new job"}
           </Button>
         </DialogFooter>
       </DialogContent>

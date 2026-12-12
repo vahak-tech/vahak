@@ -5,8 +5,52 @@ import pytest
 SITE = "https://quotes.example.com"
 
 
-async def test_extracted_endpoints_create_prepared_follow_up_job(admin, make_job, make_vahan):
-    parent = await make_job([SITE + "/start"])
+async def test_extracted_endpoints_recorded_without_creating_child_job_by_default(
+    admin, make_job, make_vahan
+):
+    parent = await make_job([SITE + "/start"], job_name="Seed crawl")
+    assert parent["name"] == "Seed crawl"
+    assert parent["auto_follow_up"] is False
+    vahan = await make_vahan()
+    grant = (await vahan.next()).json()
+    attempt_id = grant["attempt"]["id"]
+
+    res = await vahan.result(
+        attempt_id,
+        http_status=200,
+        extracted_endpoints=[
+            SITE + "/start",  # already in parent -> stored with already_seen_in_chain=True
+            SITE + "/next",
+            SITE + "/next",  # duplicate -> deduped
+            "javascript:alert(1)",  # invalid -> ignored
+            SITE + "/other",
+        ],
+    )
+    assert res.status_code == 200
+
+    all_jobs = (await admin.get("/api/jobs")).json()["jobs"]
+    follow_ups = [j for j in all_jobs if j["parent_job_id"] == parent["id"]]
+    assert follow_ups == []
+
+    detail = (await admin.get(f"/api/jobs/{parent['id']}")).json()
+    assert detail["discovered_count"] == 3
+    assert detail["requests_count"] == 1
+    by_url = {d["url"]: d for d in detail["discovered_links"]}
+    assert set(by_url) == {SITE + "/start", SITE + "/next", SITE + "/other"}
+    assert by_url[SITE + "/start"]["already_seen_in_chain"] is True
+    assert by_url[SITE + "/next"]["already_seen_in_chain"] is False
+    assert by_url[SITE + "/next"]["discovered_from_url"] == SITE + "/start"
+    assert by_url[SITE + "/next"]["source_attempt_id"] == attempt_id
+
+    disc_page = (await admin.get(f"/api/jobs/{parent['id']}/discovered")).json()
+    assert disc_page["total"] == 3
+    assert len(disc_page["discovered_links"]) == 3
+
+
+async def test_extracted_endpoints_create_prepared_follow_up_when_auto_follow_up_enabled(
+    admin, make_job, make_vahan
+):
+    parent = await make_job([SITE + "/start"], auto_follow_up=True)
     vahan = await make_vahan()
     grant = (await vahan.next()).json()
     attempt_id = grant["attempt"]["id"]
@@ -82,7 +126,7 @@ async def test_explicit_follow_up_job_honours_start_mode(admin, make_job, make_v
 async def test_patch_approves_auto_created_follow_up_and_post_adopts_it(
     admin, make_job, make_vahan
 ):
-    p1 = await make_job([SITE + "/a"])
+    p1 = await make_job([SITE + "/a"], auto_follow_up=True)
     vahan = await make_vahan()
     g1 = (await vahan.next()).json()
     await vahan.result(g1["attempt"]["id"], http_status=200, extracted_endpoints=[SITE + "/b"])
@@ -101,7 +145,7 @@ async def test_patch_approves_auto_created_follow_up_and_post_adopts_it(
     await admin.post(f"/api/jobs/{follow['id']}/abort")
 
     # A second auto-created follow-up can be adopted via POST /api/jobs without 409 conflict.
-    p2 = await make_job([SITE + "/c1", SITE + "/c2"])
+    p2 = await make_job([SITE + "/c1", SITE + "/c2"], auto_follow_up=True)
     g2 = (await vahan.next()).json()
     await vahan.result(g2["attempt"]["id"], http_status=200, extracted_endpoints=[SITE + "/d1"])
     adopted = await admin.post(
@@ -125,3 +169,102 @@ async def test_patch_approves_auto_created_follow_up_and_post_adopts_it(
         json={"source_id": p2["source_id"], "urls": [], "start": False, "parent_job_id": p2["id"]},
     )
     assert duplicate.status_code == 409
+
+
+async def test_mutual_links_deduplicated_across_ancestor_chain_and_depth_bounded(
+    admin, make_job, make_vahan
+):
+    # A -> B, and B links back to A: A must not be re-queued, preventing an A <-> B loop.
+    job_a = await make_job([SITE + "/page-a"], auto_follow_up=True)
+    vahan = await make_vahan()
+    g_a = (await vahan.next()).json()
+    await vahan.result(
+        g_a["attempt"]["id"], http_status=200, extracted_endpoints=[SITE + "/page-b"]
+    )
+
+    job_b = next(
+        j
+        for j in (await admin.get("/api/jobs")).json()["jobs"]
+        if j["parent_job_id"] == job_a["id"]
+    )
+    await admin.patch(f"/api/jobs/{job_b['id']}", json={"approve": True})
+
+    g_b = (await vahan.next()).json()
+    assert g_b["job"]["id"] == job_b["id"]
+    await vahan.result(
+        g_b["attempt"]["id"],
+        http_status=200,
+        extracted_endpoints=[SITE + "/page-a"],
+    )
+
+    # /page-a is recorded in B's discovered links (already_seen_in_chain) with no child C.
+    all_jobs = (await admin.get("/api/jobs")).json()["jobs"]
+    assert [j for j in all_jobs if j["parent_job_id"] == job_b["id"]] == []
+    b_detail = (await admin.get(f"/api/jobs/{job_b['id']}")).json()
+    assert b_detail["discovered_count"] == 1
+    assert b_detail["discovered_links"][0]["url"] == SITE + "/page-a"
+    assert b_detail["discovered_links"][0]["already_seen_in_chain"] is True
+
+    # Bounded discovery depth: at MAX_DISCOVERY_DEPTH, auto-follow-up stops spawning children.
+    from vahak.services.jobs import MAX_DISCOVERY_DEPTH
+
+    head = await make_job([SITE + "/d0"], auto_follow_up=True)
+    source_id = head["source_id"]
+    parent_id = head["id"]
+    for depth in range(1, MAX_DISCOVERY_DEPTH + 1):
+        child = await admin.post(
+            "/api/jobs",
+            json={
+                "source_id": source_id,
+                "urls": [SITE + f"/d{depth}"],
+                "start": depth == MAX_DISCOVERY_DEPTH,
+                "parent_job_id": parent_id,
+                "auto_follow_up": True,
+            },
+        )
+        assert child.status_code == 201, child.text
+        parent_id = child.json()["id"]
+    # Run the deepest job (depth == MAX_DISCOVERY_DEPTH)
+    while True:
+        g_deep = (await vahan.next()).json()
+        if g_deep["job"]["id"] == parent_id:
+            break
+        await vahan.result(g_deep["attempt"]["id"], http_status=200)
+    await vahan.result(
+        g_deep["attempt"]["id"],
+        http_status=200,
+        extracted_endpoints=[SITE + "/beyond-depth-limit"],
+    )
+    deep_jobs = (await admin.get("/api/jobs")).json()["jobs"]
+    assert [j for j in deep_jobs if j["parent_job_id"] == parent_id] == []
+
+
+async def test_job_rename_and_last_error_cleared_on_recovery(admin, make_job, make_vahan):
+    job = await make_job([SITE + "/flaky"], job_name="Initial Name")
+    assert job["name"] == "Initial Name"
+    renamed = await admin.patch(f"/api/jobs/{job['id']}", json={"name": "Renamed Job"})
+    assert renamed.status_code == 200
+    assert renamed.json()["name"] == "Renamed Job"
+
+    vahan = await make_vahan()
+    g1 = (await vahan.next()).json()
+    await vahan.result(
+        g1["attempt"]["id"],
+        status="failed",
+        error="dns_error",
+        logs=["[preflight] dns_error for https://quotes.example.com/flaky"],
+    )
+    partial = (await admin.get(f"/api/jobs/{job['id']}")).json()
+    assert partial["status"] == "partially_completed"
+    assert partial["last_error"] == "dns_error"
+
+    retried = await admin.post(f"/api/jobs/{job['id']}/retry-failed", json={})
+    assert retried.status_code == 200
+    assert retried.json()["last_error"] is None
+
+    g2 = (await vahan.next()).json()
+    await vahan.result(g2["attempt"]["id"], http_status=200)
+    recovered = (await admin.get(f"/api/jobs/{job['id']}")).json()
+    assert recovered["status"] == "completed"
+    assert recovered["last_error"] is None
+    assert recovered["name"] == "Renamed Job"

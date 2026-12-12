@@ -7,12 +7,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError, not_found
 from vahak.ids import utcnow
-from vahak.models import Attempt, Job, JobTarget, Source
+from vahak.models import Attempt, Job, JobDiscoveredLink, JobTarget, Source
 from vahak.services import commands, tags, trail
 from vahak.services.access import get_owned, owned
 from vahak.services.urls import check_url
 from vahak_protocol.common import JobStatus, StartMode
 from vahak_protocol.errors import ErrorCode
+
+MAX_DISCOVERY_DEPTH = 10
 
 TERMINAL = (
     JobStatus.completed.value,
@@ -41,6 +43,98 @@ def clean_urls(urls: list[str]) -> list[str]:
     return list(dict.fromkeys(cleaned))
 
 
+def _normalize_name(name: str | None) -> str | None:
+    if name is None:
+        return None
+    stripped = name.strip()
+    return stripped[:200] or None
+
+
+async def ancestor_chain_ids(session: AsyncSession, org_id: UUID, job: Job) -> list[UUID]:
+    """Return [job.id, parent.id, ...] up to MAX_DISCOVERY_DEPTH + 1 entries."""
+    chain: list[UUID] = [job.id]
+    seen: set[UUID] = {job.id}
+    cursor = job.parent_job_id
+    while cursor is not None and cursor not in seen and len(chain) <= MAX_DISCOVERY_DEPTH + 1:
+        seen.add(cursor)
+        chain.append(cursor)
+        cursor = await session.scalar(
+            select(Job.parent_job_id).where(Job.org_id == org_id, Job.id == cursor)
+        )
+    return chain
+
+
+async def chain_target_urls(session: AsyncSession, org_id: UUID, chain_ids: list[UUID]) -> set[str]:
+    if not chain_ids:
+        return set()
+    return set(
+        await session.scalars(
+            select(JobTarget.url).where(JobTarget.org_id == org_id, JobTarget.job_id.in_(chain_ids))
+        )
+    )
+
+
+async def job_extras(
+    session: AsyncSession, org_id: UUID, job_id: UUID
+) -> tuple[int, int, str | None, UUID | None]:
+    """Return (discovered_count, requests_count, first_target_url, follow_up_job_id)."""
+    discovered = (
+        await session.scalar(
+            select(func.count())
+            .select_from(JobDiscoveredLink)
+            .where(JobDiscoveredLink.org_id == org_id, JobDiscoveredLink.job_id == job_id)
+        )
+        or 0
+    )
+    requests_count = (
+        await session.scalar(
+            select(func.count())
+            .select_from(Attempt)
+            .where(Attempt.org_id == org_id, Attempt.job_id == job_id)
+        )
+        or 0
+    )
+    first_target_url = await session.scalar(
+        select(JobTarget.url)
+        .where(JobTarget.org_id == org_id, JobTarget.job_id == job_id)
+        .order_by(JobTarget.created_at, JobTarget.id)
+        .limit(1)
+    )
+    follow_up_job_id = await session.scalar(
+        select(Job.id).where(Job.org_id == org_id, Job.parent_job_id == job_id).limit(1)
+    )
+    return discovered, requests_count, first_target_url, follow_up_job_id
+
+
+async def list_discovered_links(
+    session: AsyncSession, job: Job, *, limit: int = 500, offset: int = 0
+) -> tuple[list[dict], int]:
+    """List discovered endpoints on a job with already_seen_in_chain flags."""
+    base = owned(JobDiscoveredLink, job.org_id).where(JobDiscoveredLink.job_id == job.id)
+    total = await session.scalar(select(func.count()).select_from(base.subquery())) or 0
+    rows = list(
+        await session.scalars(
+            base.order_by(JobDiscoveredLink.created_at, JobDiscoveredLink.id)
+            .offset(offset)
+            .limit(limit)
+        )
+    )
+    chain_ids = await ancestor_chain_ids(session, job.org_id, job)
+    seen_urls = await chain_target_urls(session, job.org_id, chain_ids)
+    items = [
+        {
+            "id": str(row.id),
+            "url": row.url,
+            "discovered_from_url": row.discovered_from_url,
+            "source_attempt_id": str(row.source_attempt_id) if row.source_attempt_id else None,
+            "created_at": row.created_at,
+            "already_seen_in_chain": row.url in seen_urls,
+        }
+        for row in rows
+    ]
+    return items, total
+
+
 async def counts(session: AsyncSession, org_id: UUID, job_id: UUID) -> dict[str, int]:
     rows = await session.execute(
         select(JobTarget.status, func.count())
@@ -67,6 +161,8 @@ async def evaluate(session: AsyncSession, job: Job) -> None:
         if (tally.get("failed") or tally.get("blocked"))
         else JobStatus.completed
     ).value
+    if done == JobStatus.completed.value:
+        job.last_error = None
     if job.status != done:
         await _finish(session, job, done)
 
@@ -169,6 +265,8 @@ async def create(
     urls: list[str],
     *,
     start: bool,
+    name: str | None = None,
+    auto_follow_up: bool = False,
     parent_job_id: UUID | None = None,
     start_mode: StartMode = StartMode.after_endpoints,
     parameters: dict | None = None,
@@ -216,6 +314,11 @@ async def create(
                 raise _conflict("This job already has a follow-up job.", parent)
             existing.requested_by_user_id = user_id
             existing.start_mode = start_mode.value
+            clean_name = _normalize_name(name)
+            if clean_name is not None:
+                existing.name = clean_name
+            if auto_follow_up:
+                existing.auto_follow_up = True
             if parameters is not None:
                 eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
                 existing.instruction = eff_instr
@@ -263,6 +366,8 @@ async def create(
         org_id=org_id,
         source_id=source_id,
         parent_job_id=parent_job_id,
+        name=_normalize_name(name),
+        auto_follow_up=auto_follow_up,
         requested_by_user_id=user_id,
         instruction=eff_instr,
         instruction_version=source.instruction_version,
@@ -293,12 +398,20 @@ async def configure(
     job: Job,
     user_id: UUID,
     *,
+    name: str | None = None,
+    name_set: bool = False,
     start_mode: StartMode | None = None,
     approve: bool | None = None,
     parameters: dict | None = None,
 ) -> Job:
+    if start_mode is None and approve is None and parameters is None:
+        if name_set:
+            job.name = _normalize_name(name)
+        return job
     if job.status != JobStatus.prepared.value:
         raise _conflict("Only a prepared job can be changed.", job)
+    if name_set:
+        job.name = _normalize_name(name)
     if start_mode is not None:
         job.start_mode = start_mode.value
     if parameters is not None:
@@ -316,41 +429,83 @@ async def configure(
     return job
 
 
-async def add_extracted_targets(
-    session: AsyncSession, parent: Job, attempt_id: UUID, urls: list[str]
-) -> tuple[Job, bool] | None:
-    """Attach script-extracted URLs to this job's follow-up job (creating one in prepared)."""
+def _normalize_extracted_urls(urls: list[str]) -> list[str]:
     cleaned: list[str] = []
     for raw in urls:
         try:
             cleaned.append(check_url(raw))
         except (ValueError, UnicodeError):
             continue
-    deduped = list(dict.fromkeys(cleaned))
+    return list(dict.fromkeys(cleaned))
+
+
+async def record_discovered_links(
+    session: AsyncSession,
+    job: Job,
+    attempt_id: UUID,
+    discovered_from_url: str,
+    urls: list[str],
+) -> list[str]:
+    """Persist discovered URLs on the parent job for review, deduplicated per job."""
+    deduped = _normalize_extracted_urls(urls)
     if not deduped:
-        return None
-    parent_urls = set(
+        return []
+    existing = set(
         await session.scalars(
-            select(JobTarget.url).where(
-                JobTarget.org_id == parent.org_id, JobTarget.job_id == parent.id
+            select(JobDiscoveredLink.url).where(
+                JobDiscoveredLink.org_id == job.org_id,
+                JobDiscoveredLink.job_id == job.id,
             )
         )
     )
-    candidates = [u for u in deduped if u not in parent_urls]
-    if not candidates:
+    for url in deduped:
+        if url in existing:
+            continue
+        session.add(
+            JobDiscoveredLink(
+                org_id=job.org_id,
+                job_id=job.id,
+                url=url,
+                discovered_from_url=discovered_from_url[:2048],
+                source_attempt_id=attempt_id,
+            )
+        )
+        existing.add(url)
+    return deduped
+
+
+async def add_extracted_targets(
+    session: AsyncSession, parent: Job, attempt_id: UUID, urls: list[str]
+) -> tuple[Job, bool] | None:
+    """Attach extracted URLs to a follow-up child only when opted-in or pre-created."""
+    deduped = _normalize_extracted_urls(urls)
+    if not deduped:
         return None
     follow_up = await session.scalar(
         owned(Job, parent.org_id).where(Job.parent_job_id == parent.id)
     )
+    if follow_up is None and not parent.auto_follow_up:
+        return None
+    if follow_up is not None and follow_up.status == JobStatus.aborted.value:
+        return None
+    chain_ids = await ancestor_chain_ids(session, parent.org_id, parent)
+    if follow_up is None and len(chain_ids) > MAX_DISCOVERY_DEPTH:
+        return None
+    seen_in_chain = await chain_target_urls(session, parent.org_id, chain_ids)
+    candidates = [u for u in deduped if u not in seen_in_chain]
+    if not candidates:
+        return None
     if follow_up is None:
         fmt, target_id, wh_url, wh_secret = _resolve_child_sinks(parent)
         follow_up = Job(
             org_id=parent.org_id,
             source_id=parent.source_id,
             parent_job_id=parent.id,
+            auto_follow_up=parent.auto_follow_up,
             instruction=parent.instruction,
             instruction_version=parent.instruction_version,
             bundle_id=parent.bundle_id,
+            parameters=dict(parent.parameters or {}),
             start_mode=StartMode.after_endpoints.value,
             status=JobStatus.prepared.value,
             on_complete_export_format=fmt,
@@ -364,8 +519,6 @@ async def add_extracted_targets(
         )
         session.add(follow_up)
         await session.flush()
-    elif follow_up.status == JobStatus.aborted.value:
-        return None
     existing = set(
         await session.execute(
             select(JobTarget.url, JobTarget.required_tag).where(
@@ -538,6 +691,9 @@ async def retry(session: AsyncSession, job: Job, target_ids: list[UUID] | None) 
     for target in targets:
         target.status = "pending"
     await evaluate(session, job)
+    tally = await counts(session, job.org_id, job.id)
+    if not (tally.get("failed") or tally.get("blocked")):
+        job.last_error = None
     return len(targets)
 
 
@@ -547,6 +703,9 @@ async def ignore_failed(session: AsyncSession, job: Job, target_ids: list[UUID] 
     for target in targets:
         target.status = "ignored"
     await evaluate(session, job)
+    tally = await counts(session, job.org_id, job.id)
+    if not (tally.get("failed") or tally.get("blocked")):
+        job.last_error = None
     return len(targets)
 
 

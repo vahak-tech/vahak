@@ -122,7 +122,9 @@ async def make_vahan(app, admin):
 
 @pytest.fixture
 def make_job(admin):
-    async def make(urls, *, name="Quotes", rules=(), start=True) -> dict:
+    async def make(
+        urls, *, name="Quotes", rules=(), start=True, auto_follow_up=False, job_name=None
+    ) -> dict:
         source = await admin.post("/api/sources", json={"name": name, "base_url": urls[0]})
         assert source.status_code == 201, source.text
         for scope, host, interval, concurrency in rules:
@@ -136,9 +138,12 @@ def make_job(admin):
                 },
             )
             assert put.status_code == 200, put.text
-        job = await admin.post(
-            "/api/jobs", json={"source_id": source.json()["id"], "urls": urls, "start": start}
-        )
+        body = {"source_id": source.json()["id"], "urls": urls, "start": start}
+        if auto_follow_up:
+            body["auto_follow_up"] = True
+        if job_name is not None:
+            body["name"] = job_name
+        job = await admin.post("/api/jobs", json=body)
         assert job.status_code == 201, job.text
         return job.json()
 

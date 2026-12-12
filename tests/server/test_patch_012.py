@@ -35,6 +35,7 @@ async def test_parent_to_child_completion_sink_inheritance(admin, make_job, make
             json={
                 "source_id": seed["source_id"],
                 "urls": ["https://quotes.example.com/start"],
+                "auto_follow_up": True,
                 "on_complete_export_format": "jsonl",
                 "on_complete_webhook_url": "https://hooks.example.com/ingest",
                 "on_complete_webhook_secret": "top-secret",

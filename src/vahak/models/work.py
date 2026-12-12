@@ -143,6 +143,8 @@ class Job(Base):
     total_pages: Mapped[int] = mapped_column(default=0)
     total_failed_urls: Mapped[int] = mapped_column(default=0)
     last_error: Mapped[str | None]
+    name: Mapped[str | None] = mapped_column(String(200))
+    auto_follow_up: Mapped[bool] = mapped_column(default=False)
     parameters: Mapped[Any] = mapped_column(JSON, default=dict)
     schedule_id: Mapped[UUID | None]
     on_complete_export_format: Mapped[str | None]
@@ -180,6 +182,27 @@ class JobTarget(Base):
     parsed_from_attempt_id: Mapped[UUID | None]
     created_at: Mapped[datetime] = created_at()
     updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
+
+
+class JobDiscoveredLink(Base):
+    """Extracted endpoints discovered while running a job, held for explicit follow-up."""
+
+    __tablename__ = "job_discovered_links"
+    __table_args__ = (
+        tenant_key(),
+        tenant_fk("job_id", "jobs"),
+        tenant_fk("source_attempt_id", "attempts", use_alter=True),
+        UniqueConstraint("job_id", "url"),
+        Index(None, "org_id", "job_id", "created_at"),
+    )
+
+    id: Mapped[UUID] = pk()
+    org_id: Mapped[UUID] = org_column()
+    job_id: Mapped[UUID]
+    url: Mapped[str] = mapped_column(String(2048))
+    discovered_from_url: Mapped[str | None] = mapped_column(String(2048))
+    source_attempt_id: Mapped[UUID | None]
+    created_at: Mapped[datetime] = created_at()
 
 
 class Attempt(Base):

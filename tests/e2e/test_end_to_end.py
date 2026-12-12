@@ -249,14 +249,13 @@ async def test_a_real_script_runs_in_a_real_container_and_its_page_stays_on_the_
     saved = list((machine.home / "pages").glob("*.gz"))
     assert len(saved) == 1
     assert json.loads(gzip.decompress(saved[0].read_bytes())) == {"title": "Quotes", "status": 200}
-    # The script's links became endpoints on a prepared follow-up job.
+    # The script's links are recorded on discovered_links without auto-creating child jobs.
     assert {t["url"] for t in detail["targets"]} == {site.url("/q")}
     all_jobs = (await pilot.get("/api/jobs")).json()["jobs"]
     follow_ups = [j for j in all_jobs if j.get("parent_job_id") == made.json()["id"]]
-    assert len(follow_ups) == 1 and follow_ups[0]["status"] == "prepared"
-    follow_detail = (await pilot.get(f"/api/jobs/{follow_ups[0]['id']}")).json()
-    assert {t["url"] for t in follow_detail["targets"]} == {
+    assert follow_ups == []
+    assert detail["discovered_count"] == 2
+    assert {d["url"] for d in detail["discovered_links"]} == {
         site.url("/next"),
         site.url("/other"),
     }
-    assert all(t["origin"] == "parsed" for t in follow_detail["targets"])

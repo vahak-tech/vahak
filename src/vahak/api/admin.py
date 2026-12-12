@@ -174,6 +174,8 @@ class NewJob(Strict):
     source_id: UUID
     urls: list[str] = Field(default_factory=list, max_length=10_000)
     start: bool = True
+    name: str | None = Field(default=None, max_length=200)
+    auto_follow_up: bool = False
     parent_job_id: UUID | None = None
     start_mode: StartMode = StartMode.after_endpoints
     parameters: dict | None = None
@@ -216,6 +218,7 @@ class AlertChannelChange(Strict):
 
 
 class JobChange(Strict):
+    name: str | None = Field(default=None, max_length=200)
     start_mode: StartMode | None = None
     approve: bool | None = None
     parameters: dict | None = None
@@ -1005,8 +1008,18 @@ async def unblock(body: Unblock, request: Request, who: Admin = Who):
 
 async def _job_view(session, org_id: UUID, row: Job, *, read_only: bool = False) -> dict:
     source = await get_owned(session, Source, org_id, row.source_id)
+    discovered_count, requests_count, first_target_url, follow_up_job_id = await jobs.job_extras(
+        session, org_id, row.id
+    )
     return views.job(
-        row, source.name, await jobs.counts(session, org_id, row.id), read_only=read_only
+        row,
+        source.name,
+        await jobs.counts(session, org_id, row.id),
+        read_only=read_only,
+        discovered_count=discovered_count,
+        requests_count=requests_count,
+        first_target_url=first_target_url,
+        follow_up_job_id=follow_up_job_id,
     )
 
 
@@ -1072,6 +1085,8 @@ async def create_job(body: NewJob, request: Request, who: Admin = Who):
             body.source_id,
             body.urls,
             start=body.start,
+            name=body.name,
+            auto_follow_up=body.auto_follow_up,
             parent_job_id=body.parent_job_id,
             start_mode=body.start_mode,
             parameters=body.parameters,
@@ -1107,6 +1122,8 @@ async def get_job(
     targets_offset: int = Query(default=0, ge=0),
     attempts_limit: int = Query(default=500, ge=1, le=2000),
     attempts_offset: int = Query(default=0, ge=0),
+    discovered_limit: int = Query(default=500, ge=1, le=2000),
+    discovered_offset: int = Query(default=0, ge=0),
     who: Admin = Who,
 ):
     async with app_state(request).db.read() as session:
@@ -1133,6 +1150,9 @@ async def get_job(
             .offset(attempts_offset)
             .limit(attempts_limit)
         )
+        discovered_links, _ = await jobs.list_discovered_links(
+            session, row, limit=discovered_limit, offset=discovered_offset
+        )
         return {
             **await _job_view(session, who.org_id, row, read_only=who.user.read_only),
             "targets": [views.target(t) for t in targets],
@@ -1140,6 +1160,26 @@ async def get_job(
                 views.attempt(a, url, name, read_only=who.user.read_only)
                 for a, url, name in attempts
             ],
+            "discovered_links": discovered_links,
+        }
+
+
+@router.get("/jobs/{job_id}/discovered")
+async def get_job_discovered(
+    job_id: UUID,
+    request: Request,
+    limit: int = Query(default=500, ge=1, le=2000),
+    offset: int = Query(default=0, ge=0),
+    who: Admin = Who,
+):
+    async with app_state(request).db.read() as session:
+        row = await get_owned(session, Job, who.org_id, job_id)
+        items, total = await jobs.list_discovered_links(session, row, limit=limit, offset=offset)
+        return {
+            "discovered_links": items,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
         }
 
 
@@ -1153,6 +1193,8 @@ async def patch_job(job_id: UUID, body: JobChange, request: Request, who: Admin 
             session,
             row,
             who.user.id,
+            name=body.name,
+            name_set="name" in body.model_fields_set,
             start_mode=body.start_mode,
             approve=body.approve,
             parameters=body.parameters,

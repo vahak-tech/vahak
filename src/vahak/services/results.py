@@ -394,6 +394,9 @@ async def apply(
     follow_up_id: UUID | None = None
     follow_up_nudge = False
     if not voided and body.extracted_endpoints:
+        await jobs.record_discovered_links(
+            session, job, attempt.id, target.url, body.extracted_endpoints
+        )
         added = await jobs.add_extracted_targets(session, job, attempt.id, body.extracted_endpoints)
         if added is not None:
             follow_up_id, follow_up_nudge = added[0].id, added[1]

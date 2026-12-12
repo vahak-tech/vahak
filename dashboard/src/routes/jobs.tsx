@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router";
 import { Ago } from "@/components/app/helpers";
+import { JobRowIdentity, jobTotal } from "@/components/app/job-identity";
 import { EmptyState, ErrorState, LoadingRows, PageHeader } from "@/components/app/page";
 import { StatusBadge } from "@/components/app/status";
 import { CountBar } from "@/components/app/visuals";
@@ -15,8 +16,6 @@ import { plural } from "@/lib/utils";
 type View = "all" | "active" | "decide" | "done";
 const ACTIVE = ["prepared", "queued", "running", "paused"];
 const DONE = ["completed", "aborted"];
-
-export const jobTotal = (job: Job) => Object.values(job.counts).reduce((a, b) => a + b, 0);
 
 export function Jobs() {
   const [view, setView] = useState<View>("all");
@@ -40,7 +39,14 @@ export function Jobs() {
     if (view === "active" && !ACTIVE.includes(j.status)) return false;
     if (view === "decide" && j.status !== "partially_completed") return false;
     if (view === "done" && !DONE.includes(j.status)) return false;
-    return !search || j.source_name.toLowerCase().includes(search.toLowerCase());
+    if (!search) return true;
+    const q = search.toLowerCase();
+    return (
+      j.source_name.toLowerCase().includes(q) ||
+      (j.name ?? "").toLowerCase().includes(q) ||
+      j.id.toLowerCase().includes(q) ||
+      (j.first_target_url ?? "").toLowerCase().includes(q)
+    );
   });
 
   return (
@@ -64,8 +70,8 @@ export function Jobs() {
           </TabsList>
         </Tabs>
         <Input
-          aria-label="Search by source name"
-          placeholder="Search by source"
+          aria-label="Search jobs by name, source, ID, or URL"
+          placeholder="Search jobs or sources"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
           className="h-8 w-56"
@@ -91,7 +97,7 @@ export function Jobs() {
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Source</TableHead>
+                <TableHead>Job</TableHead>
                 <TableHead>Status</TableHead>
                 <TableHead>Progress</TableHead>
                 <TableHead>Pages</TableHead>
@@ -101,21 +107,8 @@ export function Jobs() {
             <TableBody>
               {shown.map((job) => (
                 <TableRow key={job.id}>
-                  <TableCell>
-                    <Link to={`/jobs/${job.id}`} className="font-medium underline-offset-4 hover:underline">
-                      {job.source_name}
-                    </Link>
-                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                      <span className="mono">{job.id.slice(0, 8)}</span>
-                      {job.parent_job_id && (
-                        <span>
-                          · follow-up to{" "}
-                          <Link to={`/jobs/${job.parent_job_id}`} className="underline underline-offset-2">
-                            {job.parent_job_id.slice(0, 8)}
-                          </Link>
-                        </span>
-                      )}
-                    </div>
+                  <TableCell className="whitespace-normal">
+                    <JobRowIdentity job={job} showSource />
                   </TableCell>
                   <TableCell>
                     <StatusBadge value={job.status} />
