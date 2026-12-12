@@ -964,6 +964,15 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
         await state.db.dispose()
 
 
+def _configure_stdio_utf8() -> None:
+    """Ensure stdio JSON-RPC streams use UTF-8 even when the OS defaults to cp1252."""
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
+
 def serve_stdio(config: Config, *, org_id: UUID | None = None) -> None:
+    _configure_stdio_utf8()
     logging.basicConfig(stream=sys.stderr, level=logging.INFO)
     asyncio.run(_serve_stdio_async(config, org_id))
