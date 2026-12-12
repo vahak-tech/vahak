@@ -433,7 +433,15 @@ async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, monkeypatch,
         await admin.post("/api/mcp", json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
     ).json()
     names = {t["name"] for t in listed["result"]["tools"]}
-    assert {"list_sources", "create_job", "list_pages", "create_schedule", "list_alerts"} <= names
+    assert {
+        "list_bundles",
+        "list_sources",
+        "create_source",
+        "create_job",
+        "list_pages",
+        "create_schedule",
+        "list_alerts",
+    } <= names
 
     created = (
         await admin.post(
@@ -500,7 +508,224 @@ async def test_mcp_http_and_read_only_guard(admin, app, make_vahan, monkeypatch,
             read_only=True,
         )
         assert blocked["result"]["isError"] is True
+        blocked_source = await mcp.handle_message(
+            state,
+            org.id,
+            None,
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_source",
+                    "arguments": {
+                        "name": "BlockedSrc",
+                        "base_url": "https://mcp.example.com",
+                    },
+                },
+            },
+            read_only=True,
+        )
+        assert blocked_source["result"]["isError"] is True
     _ = make_vahan, monkeypatch, setup, UUID
+
+
+async def test_mcp_bundles_create_source_followups_discovered_and_zip_unpack(
+    admin, make_vahan, state
+):
+    import io
+    import zipfile
+
+    from bundle_helpers import Pilot, bundle, manifest
+
+    from vahak import signing
+
+    await _enable_pro_license(admin, state)
+    org_id = UUID((await admin.get("/api/me")).json()["org"]["id"])
+    pilot = Pilot()
+    await signing.install(state.config, pilot.public)
+
+    pkg = bundle({"script.py": "def handle(ctx, ep): pass\n"})
+    man = manifest(
+        allowed_hosts=["mcp-e2e.example.com"],
+        parameters_schema={"type": "object", "properties": {"max_links": {"type": "integer"}}},
+    )
+    envelope = pilot.sign(pkg, man, org=org_id)
+    up_bundle = await admin.post(
+        "/api/bundles",
+        content=pkg,
+        headers={
+            "X-Vahak-Signature": base64.b64encode(envelope.encode()).decode(),
+            "X-Vahak-Bundle-Name": "news-watcher",
+        },
+    )
+    assert up_bundle.status_code == 201, up_bundle.text
+    bundle_row = up_bundle.json()
+
+    async def call_mcp(tool_name: str, arguments: dict, req_id: int = 1):
+        resp = await admin.post(
+            "/api/mcp",
+            json={
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {"name": tool_name, "arguments": arguments},
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        res = resp.json()["result"]
+        text = res["content"][0]["text"]
+        return res["isError"], text
+
+    is_err, txt = await call_mcp("list_bundles", {})
+    assert not is_err
+    listed_bundles = json.loads(txt)["bundles"]
+    assert len(listed_bundles) == 1
+    b_info = listed_bundles[0]
+    assert b_info["id"] == bundle_row["id"]
+    assert b_info["name"] == "news-watcher"
+    assert b_info["signer_fingerprint"] == bundle_row["signing_key_fingerprint"]
+    assert b_info["allowed_hosts"] == ["mcp-e2e.example.com"]
+    assert b_info["params_schema"] == man.parameters_schema
+
+    # Reject unknown bundle_id cleanly.
+    is_err, err_txt = await call_mcp(
+        "create_source",
+        {
+            "name": "Bad Bundle Source",
+            "base_url": "https://mcp-e2e.example.com",
+            "bundle_id": str(uuid4()),
+        },
+    )
+    assert is_err and err_txt
+
+    # Create source bound to the approved signed bundle.
+    is_err, src_txt = await call_mcp(
+        "create_source",
+        {
+            "name": "MCP Bundle Source",
+            "base_url": "https://mcp-e2e.example.com",
+            "bundle_id": bundle_row["id"],
+            "params": {"max_links": 5},
+            "store_on_server": True,
+            "target_tags": ["us-east"],
+            "fanout_mode": "per_tag",
+        },
+    )
+    assert not is_err, src_txt
+    created_source = json.loads(src_txt)
+    assert created_source["instruction"]["bundle_id"] == bundle_row["id"]
+    assert created_source["instruction"]["params"] == {"max_links": 5}
+    assert created_source["store_on_server"] is True
+    assert created_source["target_tags"] == ["us-east"]
+    assert created_source["fanout_mode"] == "per_tag"
+
+    # Start parent job via enhanced create_job.
+    start_url = "https://mcp-e2e.example.com/start"
+    plain_url = "https://mcp-e2e.example.com/plain"
+    is_err, job_txt = await call_mcp(
+        "create_job",
+        {
+            "source_id": created_source["id"],
+            "urls": [start_url, plain_url],
+            "name": "Parent Crawl",
+            "start": True,
+            "target_tags": ["us-east"],
+            "fanout_mode": "per_tag",
+            "on_complete_changed_only": True,
+            "on_complete_unwrap_json": True,
+        },
+    )
+    assert not is_err, job_txt
+    parent_job = json.loads(job_txt)
+    assert parent_job["name"] == "Parent Crawl"
+    assert parent_job["on_complete_changed_only"] is True
+    assert parent_job["on_complete_unwrap_json"] is True
+
+    # Worker uploads a multi-artifact ZIP (result.json + story.md + binary preview.pdf)
+    # plus extracted endpoints, and a plain single-file UTF-8 payload.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("result.json", json.dumps({"title": "Story 1"}))
+        zf.writestr("story.md", "# Story 1\n\nFull markdown story.")
+        zf.writestr("preview.pdf", b"%PDF-1.4\xff\xfe\x00binary")
+    zip_bytes = buf.getvalue()
+    plain_bytes = b"plain utf-8 text"
+
+    v = await make_vahan("mcp-worker")
+    await v.heartbeat(sandbox="ok", tags=["us-east"])
+    page_ids: dict[str, str] = {}
+    for _ in range(2):
+        g = (await v.next()).json()
+        raw = zip_bytes if g["endpoint"] == start_url else plain_bytes
+        uid = "zip-1" if g["endpoint"] == start_url else "plain-1"
+        extra = (
+            [start_url, "https://mcp-e2e.example.com/follow-1"]
+            if g["endpoint"] == start_url
+            else []
+        )
+        res = (
+            await v.result(
+                g["attempt"]["id"],
+                http_status=200,
+                extracted_endpoints=extra,
+                page={
+                    "uid": uid,
+                    "url": g["endpoint"],
+                    "http_status": 200,
+                    "fetched_at": utcnow().isoformat(),
+                    "content_hash": f"sha256:{hashlib.sha256(raw).hexdigest()}",
+                    "size_bytes": len(raw),
+                },
+            )
+        ).json()
+        page_ids[g["endpoint"]] = res["page_id"]
+        up = await v.client.post(f"/v1/pages/{res['page_id']}/content", content=raw)
+        assert up.status_code == 200
+
+    # get_page_content unpacks multi-artifact ZIP cleanly.
+    is_err, zip_content_txt = await call_mcp("get_page_content", {"page_id": page_ids[start_url]})
+    assert not is_err, zip_content_txt
+    zip_payload = json.loads(zip_content_txt)
+    assert zip_payload["encoding"] == "utf-8"
+    assert zip_payload["primary_artifact"] == "result.json"
+    assert json.loads(zip_payload["content"]) == {"title": "Story 1"}
+    assert zip_payload["artifacts"]["story.md"] == "# Story 1\n\nFull markdown story."
+    assert json.loads(zip_payload["artifacts"]["result.json"]) == {"title": "Story 1"}
+    assert zip_payload["artifacts"]["preview.pdf"].startswith("base64:")
+
+    # Single-file get_page_content remains backwards compatible.
+    is_err, plain_txt = await call_mcp("get_page_content", {"page_id": page_ids[plain_url]})
+    assert not is_err
+    plain_payload = json.loads(plain_txt)
+    assert plain_payload["encoding"] == "utf-8"
+    assert plain_payload["content"] == "plain utf-8 text"
+    assert "artifacts" not in plain_payload
+
+    # get_job includes discovered_links + accurate discovered_count.
+    is_err, get_job_txt = await call_mcp("get_job", {"job_id": parent_job["id"]})
+    assert not is_err
+    job_detail = json.loads(get_job_txt)
+    assert job_detail["discovered_count"] == 2
+    by_url = {d["url"]: d for d in job_detail["discovered_links"]}
+    assert by_url[start_url]["already_seen_in_chain"] is True
+    assert by_url["https://mcp-e2e.example.com/follow-1"]["already_seen_in_chain"] is False
+
+    # Create follow-up job from unseen discovered URL via MCP.
+    is_err, follow_txt = await call_mcp(
+        "create_job",
+        {
+            "source_id": created_source["id"],
+            "urls": ["https://mcp-e2e.example.com/follow-1"],
+            "name": "Child Follow-up",
+            "parent_job_id": parent_job["id"],
+            "start": False,
+        },
+    )
+    assert not is_err, follow_txt
+    follow_job = json.loads(follow_txt)
+    assert follow_job["parent_job_id"] == parent_job["id"]
+    assert follow_job["name"] == "Child Follow-up"
 
 
 def test_cli_mcp_requires_pro_license(monkeypatch, config):

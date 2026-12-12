@@ -19,7 +19,9 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { useSession } from "@/lib/session";
 
 const MCP_TOOLS = [
+  "list_bundles",
   "list_sources",
+  "create_source",
   "list_jobs",
   "get_job",
   "create_job",

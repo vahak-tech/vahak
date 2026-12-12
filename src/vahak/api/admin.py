@@ -573,15 +573,7 @@ def _params(source: Source) -> dict:
 
 def _link_bundle(source: Source, bundle: Bundle, params: dict) -> None:
     """The source's default instruction: new jobs copy it, running jobs keep theirs."""
-    ref = BundleRef(
-        bundle_id=bundle.id,
-        sha256=bundle.sha256,
-        version=bundle.version,
-        entrypoint=bundle.manifest["entrypoint"],
-        params=params,
-    )
-    source.instruction = ref.model_dump(mode="json")
-    source.instruction_version = bundle.version
+    bundles.link_source(source, bundle, params)
 
 
 async def _source_view(session, org_id: UUID, row: Source) -> dict:

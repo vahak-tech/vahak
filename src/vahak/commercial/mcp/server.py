@@ -22,6 +22,7 @@ from vahak.config import Config
 from vahak.ids import utcnow
 from vahak.models import (
     AlertChannel,
+    Bundle,
     Export,
     Job,
     JobSchedule,
@@ -32,19 +33,50 @@ from vahak.models import (
     Source,
     SourceRateLimit,
 )
-from vahak.services import diff, exports, jobs, settings, sinks, storage, trail
+from vahak.services import bundles, diff, exports, jobs, settings, sinks, storage, tags, trail
 from vahak.services.access import get_owned, owned
+from vahak.services.urls import check_url
 from vahak.state import AppState
-from vahak_protocol.common import StartMode
+from vahak_protocol.common import BlockPolicy, StartMode, StorageMode
+from vahak_protocol.errors import ErrorCode
 
 log = logging.getLogger("vahak.mcp")
 SUPPORTED_PROTOCOL = "2024-11-05"
 
 TOOLS: list[dict[str, Any]] = [
     {
+        "name": "list_bundles",
+        "description": "List active signed script bundles available to attach to sources.",
+        "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
         "name": "list_sources",
         "description": "List active data sources configured on this Vahak server.",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
+    },
+    {
+        "name": "create_source",
+        "description": (
+            "Create a data source configured with an existing signed bundle (no arbitrary code)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "base_url": {"type": "string"},
+                "bundle_id": {"type": "string"},
+                "params": {"type": "object"},
+                "block_policy": {"type": "string", "enum": ["auto", "pause", "ignore"]},
+                "store_on_server": {"type": "boolean"},
+                "storage_target_id": {"type": "string"},
+                "storage_mode": {"type": "string", "enum": ["reactive", "periodic", "one_time"]},
+                "storage_interval": {"type": "integer", "minimum": 30, "maximum": 86400},
+                "target_tags": {"type": "array", "items": {"type": "string"}},
+                "fanout_mode": {"type": "string", "enum": ["any_one", "per_tag"]},
+            },
+            "required": ["name", "base_url"],
+            "additionalProperties": False,
+        },
     },
     {
         "name": "list_jobs",
@@ -61,7 +93,9 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "get_job",
-        "description": "Get detailed status, target counts, and targets for a job.",
+        "description": (
+            "Get detailed status, target counts, targets, and discovered_links for a job."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {"job_id": {"type": "string"}},
@@ -71,17 +105,26 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "create_job",
-        "description": "Create and optionally start a job for a source.",
+        "description": "Create and optionally start a job (or follow-up job) for a source.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "source_id": {"type": "string"},
                 "urls": {"type": "array", "items": {"type": "string"}},
                 "start": {"type": "boolean"},
+                "name": {"type": "string"},
+                "parent_job_id": {"type": "string"},
                 "parameters": {"type": "object"},
-                "on_complete_export_format": {"type": "string", "enum": ["zip", "jsonl"]},
+                "target_tags": {"type": "array", "items": {"type": "string"}},
+                "fanout_mode": {"type": "string", "enum": ["any_one", "per_tag"]},
+                "on_complete_export_format": {
+                    "type": "string",
+                    "enum": ["zip", "jsonl", "csv"],
+                },
                 "on_complete_storage_target_id": {"type": "string"},
                 "on_complete_webhook_url": {"type": "string"},
+                "on_complete_changed_only": {"type": "boolean"},
+                "on_complete_unwrap_json": {"type": "boolean"},
             },
             "required": ["source_id", "urls"],
             "additionalProperties": False,
@@ -228,7 +271,13 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
-WRITE_TOOLS = {"create_job", "create_schedule", "trigger_schedule", "create_export"}
+WRITE_TOOLS = {
+    "create_source",
+    "create_job",
+    "create_schedule",
+    "trigger_schedule",
+    "create_export",
+}
 
 
 def _json_default(val: Any) -> Any:
@@ -256,6 +305,72 @@ def _tool_text(payload: Any, *, is_error: bool = False) -> dict[str, Any]:
     return {"content": [{"type": "text", "text": text}], "isError": is_error}
 
 
+def _decode_page_content(raw: bytes) -> dict[str, Any]:
+    """Decode single-file or multi-artifact ZIP page payloads cleanly for MCP clients."""
+    unpacked = diff.unpack_page_artifacts(raw)
+    if unpacked is None:
+        try:
+            return {"encoding": "utf-8", "content": raw.decode("utf-8")}
+        except UnicodeDecodeError:
+            return {"encoding": "base64", "content": base64.b64encode(raw).decode("ascii")}
+
+    artifacts: dict[str, str] = {}
+    text_artifacts: dict[str, str] = {}
+    for fname, data in unpacked.items():
+        try:
+            decoded = data.decode("utf-8")
+            artifacts[fname] = decoded
+            text_artifacts[fname] = decoded
+        except UnicodeDecodeError:
+            artifacts[fname] = f"base64:{base64.b64encode(data).decode('ascii')}"
+
+    primary_bytes, primary_name, _names = diff.extract_primary_content(raw)
+    try:
+        return {
+            "encoding": "utf-8",
+            "primary_artifact": primary_name,
+            "content": primary_bytes.decode("utf-8"),
+            "artifacts": artifacts,
+        }
+    except UnicodeDecodeError:
+        for preferred in ("document.md", "story.md", "content.md", "result.json"):
+            if preferred in text_artifacts:
+                return {
+                    "encoding": "utf-8",
+                    "primary_artifact": preferred,
+                    "content": text_artifacts[preferred],
+                    "artifacts": artifacts,
+                }
+        if text_artifacts:
+            first_text = next(iter(sorted(text_artifacts)))
+            return {
+                "encoding": "utf-8",
+                "primary_artifact": first_text,
+                "content": text_artifacts[first_text],
+                "artifacts": artifacts,
+            }
+        return {
+            "encoding": "base64",
+            "primary_artifact": primary_name,
+            "content": base64.b64encode(primary_bytes).decode("ascii"),
+            "artifacts": artifacts,
+        }
+
+
+def _bundle_summary(row: Bundle) -> dict[str, Any]:
+    info = bundles.view(row)
+    manifest = info.get("manifest") or {}
+    return {
+        **info,
+        "signer_fingerprint": row.signing_key_fingerprint,
+        "params_schema": manifest.get("parameters_schema"),
+        "allowed_hosts": manifest.get("allowed_hosts") or [],
+        "needs_browser": bool(manifest.get("needs_browser", False)),
+        "entrypoint": manifest.get("entrypoint"),
+        "limits": manifest.get("limits"),
+    }
+
+
 async def _call_tool(
     state: AppState,
     org_id: UUID,
@@ -270,6 +385,15 @@ async def _call_tool(
         return _tool_text("Read-only session cannot invoke mutating tools.", is_error=True)
 
     try:
+        if name == "list_bundles":
+            async with state.db.read() as session:
+                rows = list(
+                    await session.scalars(
+                        owned(Bundle, org_id).order_by(Bundle.created_at.desc(), Bundle.id)
+                    )
+                )
+            return _tool_text({"bundles": [_bundle_summary(r) for r in rows]})
+
         if name == "list_sources":
             async with state.db.read() as session:
                 sources = list(
@@ -284,6 +408,76 @@ async def _call_tool(
             for r in rules:
                 by_src.setdefault(r.source_id, []).append(r)
             return _tool_text({"sources": [views.source(s, by_src.get(s.id, [])) for s in sources]})
+
+        if name == "create_source":
+            source_name = str(args.get("name") or "").strip()
+            if not source_name or len(source_name) > 200:
+                raise ApiError(
+                    ErrorCode.invalid_request, "Source name must be between 1 and 200 characters."
+                )
+            base_url = check_url(str(args["base_url"]))
+            block_policy = BlockPolicy(str(args.get("block_policy") or BlockPolicy.auto.value))
+            store_on_server = bool(args.get("store_on_server", True))
+            st_raw = args.get("storage_target_id")
+            st_id = UUID(str(st_raw)) if st_raw else None
+            st_mode_raw = args.get("storage_mode")
+            st_mode = StorageMode(str(st_mode_raw)).value if st_mode_raw else None
+            st_interval_raw = args.get("storage_interval")
+            st_interval = int(st_interval_raw) if st_interval_raw is not None else None
+            if st_interval is not None and not 30 <= st_interval <= 86_400:
+                raise ApiError(
+                    ErrorCode.invalid_request, "storage_interval must be between 30 and 86400."
+                )
+            src_tags = tags.normalize_tags(
+                [str(t) for t in args["target_tags"]] if args.get("target_tags") is not None else []
+            )
+            fanout = tags.normalize_fanout_mode(args.get("fanout_mode"))
+            bundle_raw = args.get("bundle_id")
+            bundle_id = UUID(str(bundle_raw)) if bundle_raw else None
+            params = args.get("params")
+            if params is not None and not isinstance(params, dict):
+                raise ApiError(ErrorCode.invalid_request, "params must be an object.")
+            if bundle_id is None and params is not None:
+                raise ApiError(ErrorCode.conflict, "Choose a bundle before setting its parameters.")
+
+            async with state.db.write() as session:
+                if st_id is not None:
+                    await storage.get_active_target(session, org_id, st_id)
+                    effective_mode = st_mode or StorageMode.reactive.value
+                else:
+                    effective_mode = None
+                bundle: Bundle | None = None
+                if bundle_id is not None:
+                    bundle = await get_owned(session, Bundle, org_id, bundle_id)
+                row = Source(
+                    org_id=org_id,
+                    name=source_name,
+                    base_url=base_url,
+                    block_policy=block_policy.value,
+                    store_on_server=store_on_server,
+                    storage_target_id=st_id,
+                    storage_mode=effective_mode,
+                    storage_interval=st_interval,
+                    target_tags=src_tags,
+                    fanout_mode=fanout,
+                )
+                if bundle is not None:
+                    bundles.link_source(row, bundle, dict(params or {}))
+                session.add(row)
+                await session.flush()
+                trail.record(
+                    session,
+                    org_id,
+                    "source_created",
+                    actor_type="user" if user_id else "system",
+                    actor_id=user_id,
+                    object_type="source",
+                    object_id=row.id,
+                    via="mcp",
+                )
+                view = views.source(row, [])
+            state.hub.publish(org_id, "source", row.id)
+            return _tool_text(view)
 
         if name == "list_jobs":
             limit = min(max(int(args.get("limit", 50)), 1), 200)
@@ -316,6 +510,15 @@ async def _call_tool(
                 row = await get_owned(session, Job, org_id, job_id)
                 src = await get_owned(session, Source, org_id, row.source_id)
                 counts = await jobs.counts(session, org_id, row.id)
+                (
+                    discovered_count,
+                    requests_count,
+                    first_target_url,
+                    follow_up_job_id,
+                ) = await jobs.job_extras(session, org_id, row.id)
+                discovered_links, _ = await jobs.list_discovered_links(
+                    session, row, limit=200, offset=0
+                )
                 targets = list(
                     await session.scalars(
                         owned(JobTarget, org_id)
@@ -326,8 +529,18 @@ async def _call_tool(
                 )
             return _tool_text(
                 {
-                    **views.job(row, src.name, counts, read_only=read_only),
+                    **views.job(
+                        row,
+                        src.name,
+                        counts,
+                        read_only=read_only,
+                        discovered_count=discovered_count,
+                        requests_count=requests_count,
+                        first_target_url=first_target_url,
+                        follow_up_job_id=follow_up_job_id,
+                    ),
                     "targets": [views.target(t) for t in targets],
+                    "discovered_links": discovered_links,
                 }
             )
 
@@ -335,11 +548,22 @@ async def _call_tool(
             source_id = UUID(str(args["source_id"]))
             urls = [str(u) for u in args.get("urls", [])]
             start = bool(args.get("start", True))
+            job_name = str(args["name"]) if args.get("name") is not None else None
+            parent_raw = args.get("parent_job_id")
+            parent_job_id = UUID(str(parent_raw)) if parent_raw else None
             params = args.get("parameters")
+            target_tags = (
+                [str(t) for t in args["target_tags"]]
+                if "target_tags" in args and args["target_tags"] is not None
+                else None
+            )
+            fanout_mode = str(args["fanout_mode"]) if args.get("fanout_mode") is not None else None
             fmt = args.get("on_complete_export_format")
             tgt_raw = args.get("on_complete_storage_target_id")
             tgt_id = UUID(str(tgt_raw)) if tgt_raw else None
             webhook = args.get("on_complete_webhook_url")
+            changed_only = bool(args.get("on_complete_changed_only", False))
+            unwrap_json = bool(args.get("on_complete_unwrap_json", False))
             async with state.db.write() as session:
                 if fmt or tgt_id or webhook:
                     clean_wh = await sinks.validate_sink_fields(
@@ -359,11 +583,17 @@ async def _call_tool(
                     source_id,
                     urls,
                     start=start,
+                    name=job_name,
+                    parent_job_id=parent_job_id,
                     start_mode=StartMode.after_endpoints,
                     parameters=params,
                     on_complete_export_format=fmt,
                     on_complete_storage_target_id=tgt_id,
                     on_complete_webhook_url=clean_wh,
+                    on_complete_changed_only=changed_only,
+                    on_complete_unwrap_json=unwrap_json,
+                    target_tags=target_tags,
+                    fanout_mode=fanout_mode,
                 )
                 src = await get_owned(session, Source, org_id, row.source_id)
                 trail.record(
@@ -421,27 +651,14 @@ async def _call_tool(
                     "Page content is not yet offloaded to S3 or server storage.",
                     is_error=True,
                 )
-            try:
-                text = raw.decode("utf-8")
-                body: dict[str, Any] = {
-                    "page_id": str(page.id),
-                    "url": page.url,
-                    "content_hash": page.content_hash,
-                    "changed": page.changed,
-                    "previous_hash": page.previous_hash,
-                    "encoding": "utf-8",
-                    "content": text,
-                }
-            except UnicodeDecodeError:
-                body = {
-                    "page_id": str(page.id),
-                    "url": page.url,
-                    "content_hash": page.content_hash,
-                    "changed": page.changed,
-                    "previous_hash": page.previous_hash,
-                    "encoding": "base64",
-                    "content": base64.b64encode(raw).decode("ascii"),
-                }
+            body: dict[str, Any] = {
+                "page_id": str(page.id),
+                "url": page.url,
+                "content_hash": page.content_hash,
+                "changed": page.changed,
+                "previous_hash": page.previous_hash,
+                **_decode_page_content(raw),
+            }
             return _tool_text(body)
 
         if name == "list_schedules":

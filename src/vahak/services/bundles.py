@@ -15,11 +15,11 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from vahak.api.errors import ApiError
 from vahak.config import Config
 from vahak.ids import utcnow
-from vahak.models import Bundle
+from vahak.models import Bundle, Source
 from vahak.services import settings
 from vahak.services.access import owned
 from vahak_protocol.errors import ErrorCode
-from vahak_protocol.sandbox import BundleSignature, key_fingerprint, signing_payload
+from vahak_protocol.sandbox import BundleRef, BundleSignature, key_fingerprint, signing_payload
 
 MAX_BUNDLE = 20_000_000
 
@@ -113,6 +113,19 @@ def view(row: Bundle) -> dict:
         "expires_at": _expiry(row),
         "created_at": row.created_at.isoformat(),
     }
+
+
+def link_source(source: Source, bundle: Bundle, params: dict) -> None:
+    """Attach a signed bundle ref and parameter map onto a source."""
+    ref = BundleRef(
+        bundle_id=bundle.id,
+        sha256=bundle.sha256,
+        version=bundle.version,
+        entrypoint=bundle.manifest["entrypoint"],
+        params=params,
+    )
+    source.instruction = ref.model_dump(mode="json")
+    source.instruction_version = bundle.version
 
 
 def _expiry(row: Bundle):
