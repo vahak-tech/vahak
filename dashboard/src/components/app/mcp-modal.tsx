@@ -58,6 +58,8 @@ export function McpSetupDialog({
       args,
       env: {
         VAHAK_DATA_DIR: dataDir.trim() || "./vahak-data",
+         PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8"
       },
     };
     return JSON.stringify({ mcpServers: { vahak: serverEntry } }, null, 2);
