@@ -106,8 +106,7 @@ vahak bundle sign .
 
 
 def handle(ctx, endpoint):
-    headers = (ctx.params or {}).get("headers") or {"Accept": "application/json"}
-    page = ctx.fetch(endpoint.url, headers=headers)
+    page = ctx.fetch(endpoint.url)
     payload = page.json()
     field = (ctx.params or {}).get("items_key")
     records = payload.get(field) if (field and isinstance(payload, dict)) else payload
@@ -125,7 +124,6 @@ Fetches JSON endpoints and stores parsed responses for Vahak content-hash delta
 tracking (`New` / `Same` / `Changed`).
 
 Optional run parameters (`ctx.params`):
-- `headers`: Custom request header dict (default: `{"Accept": "application/json"}`).
 - `items_key`: Optional top-level dictionary key to extract.
 
 Build & sign:
@@ -358,7 +356,7 @@ from urllib.parse import urljoin
 
 def handle(ctx, ep):
     resp = ctx.fetch(ep.url)
-    p = ep.params or ctx.params
+    p = ctx.params or {}
     selector = p.get("selector") or "article a, h2 a, item link"
     keywords = [str(k).strip().lower() for k in (p.get("keywords") or []) if str(k).strip()]
     max_items = int(p.get("max_items") or 25)
@@ -440,12 +438,12 @@ import re
 
 
 def _clean_text(nodes):
-    return " ".join(" ".join(n.css("::text").getall()).split()).strip()
+    return " ".join(" ".join(t for n in nodes for t in n.css("::text").getall()).split()).strip()
 
 
 def handle(ctx, ep):
     resp = ctx.fetch(ep.url)
-    p = ep.params or ctx.params
+    p = ctx.params or {}
     title = _clean_text(resp.css(p.get("title_selector") or "h1"))
     raw_price = _clean_text(resp.css(p.get("price_selector") or ".price, [data-price]"))
     stock_text = _clean_text(resp.css(p.get("stock_selector") or ".stock, [data-availability]"))
@@ -510,7 +508,7 @@ regional Vahan tracks separate `previous_page_id` histories for the same SKU URL
 
 def handle(ctx, ep):
     resp = ctx.fetch(ep.url)
-    p = ep.params or ctx.params
+    p = ctx.params or {}
     ctype = (resp.headers.get("content-type") or "").lower()
     if "application/pdf" in ctype or resp.url.lower().endswith(".pdf"):
         text = ctx.pdf_text(resp)
@@ -581,7 +579,7 @@ from urllib.parse import urljoin
 
 def handle(ctx, ep):
     resp = ctx.fetch(ep.url)
-    p = ep.params or ctx.params
+    p = ctx.params or {}
     selector = p.get("content_selector") or "main, article"
     markdown = ctx.markdown(resp, selector=selector) or ctx.markdown(resp)
     title = " ".join(resp.css("title::text, h1::text").getall()).strip()

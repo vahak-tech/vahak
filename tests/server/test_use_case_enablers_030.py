@@ -84,6 +84,207 @@ async def test_vertical_recipes_include_valid_parameters_schema(admin):
         assert rid in recipes.RECIPES
 
 
+def test_every_recipe_executes_against_harness_context_with_params(monkeypatch, tmp_path):
+    import sys
+    from types import SimpleNamespace
+
+    from vahan.sandbox.harness import ctx as harness_ctx
+    from vahan.sandbox.harness import wire
+
+    monkeypatch.setattr(wire, "send", lambda **_kw: None)
+    monkeypatch.setattr(wire, "read_line", lambda: {"t": "hop_ok"})
+
+    sample_html = (
+        b"<html><head><title>Sample</title></head><body>"
+        b"<main><h1>Widget Pro</h1><div class='price'>$19.99</div>"
+        b"<div class='stock'>In Stock</div>"
+        b"<article><a href='https://example.com/item-1'>Notice Item</a></article>"
+        b"<p>Compliance clause notice text.</p></main></body></html>"
+    )
+    sample_json = b'{"data": [{"id": 1, "name": "alpha"}]}'
+    sample_rss = (
+        b"<rss><channel><item><title>Release 1</title>"
+        b"<link>https://example.com/r1</link><pubDate>2026-12-10</pubDate>"
+        b"</item></channel></rss>"
+    )
+
+    class FakeNode:
+        def __init__(self, html_str: str) -> None:
+            self.html = html_str
+
+        def find_all(self, _name: str):
+            return []
+
+        def __str__(self) -> str:
+            return self.html
+
+    class FakeSoup:
+        def __init__(self, html_str: str, _parser: str) -> None:
+            self.body = FakeNode(html_str)
+
+        def select(self, _selector: str):
+            return [FakeNode("<main><h1>Widget Pro</h1></main>")]
+
+        def find_all(self, _name: str):
+            return []
+
+    class FakePlaywrightPage:
+        def __init__(self) -> None:
+            self.main_frame = object()
+            self.url = "https://example.com/app"
+
+        def route(self, _pattern, _handler):
+            pass
+
+        def goto(self, url, **_kw):
+            self.url = url
+            return SimpleNamespace(
+                status=200,
+                all_headers=lambda: {"content-type": "text/html"},
+            )
+
+        def wait_for_selector(self, _sel, **_kw):
+            pass
+
+        def content(self) -> str:
+            return sample_html.decode("utf-8")
+
+        def close(self):
+            pass
+
+    class FakePlaywrightCtx:
+        def new_page(self):
+            return FakePlaywrightPage()
+
+        def close(self):
+            pass
+
+    class FakePlaywrightBrowser:
+        def new_context(self, **_kw):
+            return FakePlaywrightCtx()
+
+        def close(self):
+            pass
+
+    class FakeSyncPlaywright:
+        def __enter__(self):
+            return SimpleNamespace(
+                chromium=SimpleNamespace(launch=lambda **_kw: FakePlaywrightBrowser())
+            )
+
+        def __exit__(self, *_a):
+            pass
+
+    class FakeSelectorList(list):
+        def get(self):
+            return self[0].get() if self else None
+
+        def getall(self):
+            return [el.get() for el in self]
+
+    class FakeSelNode:
+        def __init__(self, text: str, href: str = "") -> None:
+            self._text = text
+            self.attrib = {"href": href} if href else {}
+
+        def get(self) -> str:
+            return self._text
+
+        def css(self, query: str):
+            if "::attr(href)" in query:
+                return FakeSelectorList(
+                    [FakeSelNode(self.attrib["href"])] if "href" in self.attrib else []
+                )
+            if "::text" in query:
+                return FakeSelectorList([FakeSelNode(self._text)])
+            return FakeSelectorList([self])
+
+    class FakeSelector:
+        def __init__(self, text: str = "", base_url: str = "") -> None:
+            self._text = text
+            self._base_url = base_url
+
+        def css(self, query: str):
+            if "::attr(href)" in query:
+                return FakeSelectorList([FakeSelNode("https://example.com/item-1")])
+            if ".price" in query:
+                return FakeSelectorList([FakeSelNode("$19.99")])
+            if ".stock" in query:
+                return FakeSelectorList([FakeSelNode("In Stock")])
+            if "article a" in query:
+                return FakeSelectorList(
+                    [FakeSelNode("Notice Item", href="https://example.com/item-1")]
+                )
+            if "::text" in query:
+                return FakeSelectorList([FakeSelNode("Widget Pro Notice")])
+            return FakeSelectorList([FakeSelNode("Widget Pro compliance notice text")])
+
+    monkeypatch.setitem(sys.modules, "parsel", SimpleNamespace(Selector=FakeSelector))
+    monkeypatch.setitem(sys.modules, "bs4", SimpleNamespace(BeautifulSoup=FakeSoup))
+    monkeypatch.setitem(
+        sys.modules, "markdownify", SimpleNamespace(markdownify=lambda _h, **_k: "# Widget Pro")
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "playwright.sync_api",
+        SimpleNamespace(Error=RuntimeError, sync_playwright=FakeSyncPlaywright),
+    )
+
+    params_by_id: dict[str, dict] = {
+        "static-html": {"selector": "main p"},
+        "json-api": {"items_key": "data"},
+        "browser-render": {"wait_until": "load"},
+        "discovery-crawler": {"contains": "example.com"},
+        "rss-feed": {"unused": True},
+        "news-feed-watcher": {"keywords": ["notice"], "max_items": 5, "extract_links": True},
+        "pricing-catalog-monitor": {"currency": "EUR", "title_selector": "h1"},
+        "regulatory-change-watcher": {"keywords": ["notice"]},
+        "rag-markdown-sync": {"follow_prefix": "https://example.com", "max_links": 10},
+    }
+
+    for rec in recipes.list_recipes():
+        out_dir = tmp_path / rec.id
+        out_dir.mkdir()
+        body = (
+            sample_json
+            if rec.id == "json-api"
+            else (sample_rss if rec.id == "rss-feed" else sample_html)
+        )
+        ctype = (
+            "application/json"
+            if rec.id == "json-api"
+            else ("application/xml" if rec.id == "rss-feed" else "text/html")
+        )
+        monkeypatch.setattr(
+            harness_ctx.Context,
+            "_once",
+            lambda _self, _url, b=body, c=ctype: (200, {"content-type": c}, b),
+        )
+
+        ctx = harness_ctx.Context(
+            "http://vahan:pw@127.0.0.1:8080",
+            "https://example.com/start",
+            params_by_id[rec.id],
+            str(out_dir),
+            1_000_000,
+        )
+        ns: dict = {}
+        exec(compile(rec.script, f"{rec.id}/script.py", "exec"), ns)
+        ns["handle"](ctx, ctx.endpoint)
+
+        result_file = out_dir / "result.json"
+        assert result_file.is_file(), rec.id
+        parsed = json.loads(result_file.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict), rec.id
+        if rec.id == "json-api":
+            assert parsed["records"] == [{"id": 1, "name": "alpha"}]
+        elif rec.id == "pricing-catalog-monitor":
+            assert parsed["currency"] == "EUR"
+            assert parsed["price"] == 19.99
+        elif rec.id == "rag-markdown-sync":
+            assert (out_dir / "document.md").read_text(encoding="utf-8") == "# Widget Pro"
+
+
 async def test_device_tags_regional_fanout_logs_and_tag_scoped_deltas(admin, make_vahan):
     v_us = await make_vahan("us-node", "203.0.113.11")
     v_eu = await make_vahan("eu-node", "203.0.113.12")
