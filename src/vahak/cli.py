@@ -55,9 +55,10 @@ def migrate(
     """Create or upgrade the database. On first run, also create the admin."""
     config = Config.from_env()
     setup.migrate(config)
-    typer.echo(f"Database is up to date: {redact_database_url(config.database_url)}")
     if setup.run(setup.has_org(config)):
+        typer.echo(f"Database is up to date: {redact_database_url(config.database_url)}")
         return
+    typer.echo(f"Database created: {redact_database_url(config.database_url)}")
     email = email or typer.prompt("Admin email")
     try:
         org_id = setup.run(
