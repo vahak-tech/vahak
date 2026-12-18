@@ -2,12 +2,21 @@
 
 import asyncio
 import gzip
+import io
 import json
+import sys
+import time
 from datetime import timedelta
+from uuid import uuid4
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from e2e_helpers import TEST_IMAGE, Reply, needs_podman, upload_bundle
 from sqlalchemy import func, select
 
+from vahak.commercial.keys import sign_license
+from vahak.commercial.mcp import server as mcp_server
+from vahak.commercial.models import LicenseClaims
 from vahak.ids import utcnow
 from vahak.models import Attempt
 from vahak.tasks import reaper
@@ -259,3 +268,88 @@ async def test_a_real_script_runs_in_a_real_container_and_its_page_stays_on_the_
         site.url("/next"),
         site.url("/other"),
     }
+
+
+async def test_mcp_stdio_create_job_wakes_idle_vahan_immediately(
+    server, pilot, site, make_machine, eventually, monkeypatch
+):
+    import base64
+    import dataclasses
+
+    site.routes["/mcp-wake"] = Reply(body=b"awake")
+    priv = Ed25519PrivateKey.generate()
+    pub = base64.b64encode(
+        priv.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    ).decode("ascii")
+    server.state.config = dataclasses.replace(server.state.config, license_public_key=pub)
+    token = sign_license(
+        priv,
+        LicenseClaims(
+            license_id=uuid4(),
+            edition="pro",
+            holder="E2E MCP",
+            email="e2e@example.test",
+            seats=1,
+            lifetime=True,
+            issued_at=utcnow(),
+        ),
+    )
+    lic_res = await pilot.put("/api/license", json={"license_key": token})
+    assert lic_res.status_code == 200, lic_res.text
+
+    source = (
+        await pilot.post(
+            "/api/sources", json={"name": "mcp-wake", "base_url": site.url("/mcp-wake")}
+        )
+    ).json()
+    await pilot.patch(f"/api/sources/{source['id']}", json={"bundle_id": pilot.bundle_id})
+
+    machine = await make_machine("idle-mcp")
+
+    async def idle_and_connected():
+        device = (await pilot.get(f"/api/devices/{machine.device_id}")).json()
+        ready = (
+            device["online"]
+            and device["stream_open"]
+            and device["capabilities"].get("sandbox")
+            and not machine.worker.wake.is_set()
+        )
+        return device if ready else None
+
+    await eventually(idle_and_connected)
+    # Give the worker's _work loop a moment to enter asyncio.wait_for(self.wake.wait(), 30).
+    await asyncio.sleep(0.15)
+
+    # Simulate `vahak serve` writing server.url so stdio MCP discovers the random port.
+    server.config.server_url_path.write_text(server.url + "\n", encoding="utf-8")
+    mcp_cfg = dataclasses.replace(server.config, license_public_key=pub)
+
+    stdio_req = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "create_job",
+                "arguments": {
+                    "source_id": source["id"],
+                    "urls": [site.url("/mcp-wake")],
+                    "start": True,
+                },
+            },
+        }
+    )
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdio_req + "\n"))
+    monkeypatch.setattr(sys, "stdout", out_buf)
+
+    started = time.monotonic()
+    await mcp_server._serve_stdio_async(mcp_cfg, None)
+    resp = json.loads(out_buf.getvalue().strip())
+    assert resp["result"]["isError"] is False, resp
+    job = json.loads(resp["result"]["content"][0]["text"])
+
+    # Idle Vahan MAX_IDLE_S is 30s; the local nudge must wake it well under 5s.
+    await eventually(job_reaches(pilot, job["id"], "completed"), timeout=5)
+    elapsed = time.monotonic() - started
+    assert elapsed < 5.0, f"expected immediate wake-up, took {elapsed:.2f}s"

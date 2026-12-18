@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from vahak import __version__, commercial, setup
 from vahak.api import admin, auth, device, errors
 from vahak.api.middleware import EdgeMiddleware
+from vahak.commercial.mcp.server import internal_router as mcp_internal_router
 from vahak.config import Config
 from vahak.state import AppState
 from vahak.tasks import reaper
@@ -40,17 +41,35 @@ class Dashboard(StaticFiles):
             return await super().get_response("index.html", scope)
 
 
+def _write_server_url(config: Config) -> None:
+    if not config.listen_url:
+        return
+    with contextlib.suppress(OSError):
+        config.data_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config.server_url_path.write_text(config.listen_url + "\n", encoding="utf-8")
+
+
+def _clear_server_url(config: Config) -> None:
+    if not config.listen_url:
+        return
+    with contextlib.suppress(OSError):
+        if config.server_url_path.read_text(encoding="utf-8").strip() == config.listen_url:
+            config.server_url_path.unlink()
+
+
 def create_app(config: Config) -> FastAPI:
     state = AppState.open(config)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app: FastAPI):
         await setup.check_ready(config, state.db)
+        _write_server_url(config)
         reaper_task = asyncio.create_task(reaper.run_forever(state))
         sched_task = asyncio.create_task(commercial.schedules.run_forever(state))
         try:
             yield
         finally:
+            _clear_server_url(config)
             for bg in (reaper_task, sched_task):
                 bg.cancel()
             for bg in (reaper_task, sched_task):
@@ -73,6 +92,7 @@ def create_app(config: Config) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(admin.router)
     app.include_router(commercial.router)
+    app.include_router(mcp_internal_router)
     app.include_router(device.router)
 
     @app.get("/healthz")

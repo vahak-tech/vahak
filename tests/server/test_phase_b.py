@@ -861,3 +861,179 @@ async def test_mcp_update_source(admin, state):
         "update_source", {"source_id": created["id"], "name": "After Archive"}
     )
     assert is_err and "archived" in archived_txt.lower()
+
+
+async def test_mcp_internal_nudge_auth_discovery_and_stdio_wiring(
+    admin, app, make_vahan, monkeypatch, state, tmp_path
+):
+    import io
+    import sys
+
+    from vahak.app import _clear_server_url, _write_server_url
+    from vahak.cli import _local_server_url
+
+    # 1. URL resolution priority: server_url > server.url file > public_url > default.
+    cfg_dir = tmp_path / "url-prio"
+    cfg_dir.mkdir()
+    cfg = Config(data_dir=cfg_dir, public_url="https://public.example.test/")
+    assert mcp_server.resolve_server_url(cfg) == "https://public.example.test"
+
+    cfg_listen = dataclasses.replace(cfg, listen_url=_local_server_url("0.0.0.0", 8085))
+    assert cfg_listen.listen_url == "http://127.0.0.1:8085"
+    _write_server_url(cfg_listen)
+    assert mcp_server.resolve_server_url(cfg) == "http://127.0.0.1:8085"
+
+    cfg_explicit = dataclasses.replace(cfg, server_url="http://127.0.0.1:9090/")
+    assert mcp_server.resolve_server_url(cfg_explicit) == "http://127.0.0.1:9090"
+
+    _clear_server_url(cfg_listen)
+    assert not cfg_listen.server_url_path.exists()
+    assert mcp_server.resolve_server_url(Config(data_dir=cfg_dir)) == "http://127.0.0.1:8000"
+
+    # 2. /api/internal/nudge rejects missing/bad tokens and unlicensed servers.
+    org_id = UUID((await admin.get("/api/me")).json()["org"]["id"])
+    no_auth = await admin.post("/api/internal/nudge", json={"org_id": str(org_id)})
+    assert no_auth.status_code == 401
+
+    bad_auth = await admin.post(
+        "/api/internal/nudge",
+        json={"org_id": str(org_id)},
+        headers={"Authorization": "Bearer wrong-token"},
+    )
+    assert bad_auth.status_code == 401
+
+    valid_headers = {"Authorization": f"Bearer {state.keys.internal_nudge_token()}"}
+    unlicensed = await admin.post(
+        "/api/internal/nudge",
+        json={"org_id": str(org_id)},
+        headers=valid_headers,
+    )
+    assert unlicensed.status_code == 403
+    assert unlicensed.json()["error"]["code"] == "license_required"
+
+    # 3. With Pro license, valid nudge delivers job_available to connected device stream.
+    await _enable_pro_license(admin, state)
+    vahan = await make_vahan("nudge-vahan")
+    vahan_uuid = UUID(str(vahan.device_id))
+    stream = state.hub.open_device(vahan_uuid)
+    try:
+        nudged = await admin.post(
+            "/api/internal/nudge",
+            json={"org_id": str(org_id)},
+            headers=valid_headers,
+        )
+        assert nudged.status_code == 204
+        msg = stream.queue.get_nowait()
+        assert msg is not None and msg.event == "job_available"
+    finally:
+        state.hub.drop_device(vahan_uuid, stream)
+
+    # 4. nudge_server succeeds via ASGITransport and fails silently when unreachable.
+    state.config = dataclasses.replace(state.config, server_url="http://127.0.0.1:8000")
+    state.nudge_transport = httpx.ASGITransport(app=app)
+    stream = state.hub.open_device(vahan_uuid)
+    try:
+        ok = await mcp_server.nudge_server(state, org_id)
+        assert ok is True
+        msg = stream.queue.get_nowait()
+        assert msg is not None and msg.event == "job_available"
+    finally:
+        state.hub.drop_device(vahan_uuid, stream)
+        state.nudge_transport = None
+
+    unreachable_state = dataclasses.replace(
+        state,
+        config=dataclasses.replace(state.config, server_url="http://127.0.0.1:1"),
+        nudge_transport=httpx.MockTransport(
+            lambda _req: (_ for _ in ()).throw(httpx.ConnectError("refused"))
+        ),
+    )
+    assert await mcp_server.nudge_server(unreachable_state, org_id) is False
+
+    # 5. _serve_stdio_async wires nudge for create_job(start=True) & trigger_schedule,
+    #    skips nudge when start=False, and succeeds silently when server is unreachable.
+    src = (
+        await admin.post(
+            "/api/sources", json={"name": "StdioNudgeSrc", "base_url": "https://example.com"}
+        )
+    ).json()
+    sched = (
+        await admin.post(
+            "/api/schedules",
+            json={
+                "source_id": src["id"],
+                "name": "StdioNudgeSched",
+                "kind": "interval",
+                "interval_seconds": 300,
+                "urls": ["https://example.com/sched"],
+            },
+        )
+    ).json()
+
+    nudge_calls: list[UUID] = []
+
+    async def fake_nudge(st, oid, **_kw):
+        nudge_calls.append(oid)
+        return True
+
+    monkeypatch.setattr(mcp_server, "nudge_server", fake_nudge)
+    monkeypatch.setattr(mcp_server.AppState, "open", classmethod(lambda cls, _cfg: state))
+    monkeypatch.setattr(state.db, "dispose", lambda: _noop_async())
+
+    stdio_requests = "\n".join(
+        [
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_job",
+                        "arguments": {
+                            "source_id": src["id"],
+                            "urls": ["https://example.com/no-start"],
+                            "start": False,
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "create_job",
+                        "arguments": {
+                            "source_id": src["id"],
+                            "urls": ["https://example.com/start"],
+                            "start": True,
+                        },
+                    },
+                }
+            ),
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "trigger_schedule",
+                        "arguments": {"schedule_id": sched["id"]},
+                    },
+                }
+            ),
+        ]
+    )
+    out_buf = io.StringIO()
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdio_requests + "\n"))
+    monkeypatch.setattr(sys, "stdout", out_buf)
+    await mcp_server._serve_stdio_async(state.config, None)
+    responses = [json.loads(line) for line in out_buf.getvalue().strip().splitlines()]
+    assert len(responses) == 3
+    assert all(r["result"]["isError"] is False for r in responses)
+    assert nudge_calls == [org_id, org_id]
+
+
+async def _noop_async() -> None:
+    return None

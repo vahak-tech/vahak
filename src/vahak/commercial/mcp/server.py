@@ -4,16 +4,22 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hmac
 import json
 import logging
 import sys
 from collections.abc import Awaitable, Callable
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, Request, Response
+from pydantic import BaseModel, ConfigDict
 
 from vahak import __version__
 from vahak.api import views
+from vahak.api.deps import app_state
 from vahak.api.errors import ApiError
 from vahak.commercial import schedules
 from vahak.commercial.keys import LicenseError
@@ -46,6 +52,7 @@ from vahak.services import (
     trail,
 )
 from vahak.services.access import get_owned, owned
+from vahak.services.nudge import job_available
 from vahak.services.urls import check_url
 from vahak.state import AppState
 from vahak_protocol.common import BlockPolicy, StartMode, StorageMode
@@ -54,6 +61,47 @@ from vahak_protocol.sandbox import BundleRef
 
 log = logging.getLogger("vahak.mcp")
 SUPPORTED_PROTOCOL = "2024-11-05"
+DEFAULT_SERVER_URL = "http://127.0.0.1:8000"
+NUDGE_TIMEOUT = httpx.Timeout(1.0, connect=0.25)
+
+internal_router = APIRouter(prefix="/api/internal")
+
+
+class InternalNudgeInput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    org_id: UUID
+    event_type: Literal["job", "source", "schedule", "export"] | None = None
+    object_id: UUID | None = None
+    nudge_vahan: bool = True
+    wake_scheduler: bool = False
+
+
+@internal_router.post("/nudge", status_code=204)
+async def internal_nudge(body: InternalNudgeInput, request: Request) -> Response:
+    """Wake paired Vahans when an external local `vahak mcp` stdio process queues work."""
+    state = app_state(request)
+    scheme, _, token = request.headers.get("authorization", "").partition(" ")
+    expected = state.keys.internal_nudge_token()
+    if scheme.lower() != "bearer" or not token or not hmac.compare_digest(token, expected):
+        raise ApiError(ErrorCode.unauthorized, "Invalid internal nudge token.")
+    async with state.db.read() as session:
+        ent = await current_entitlements(session, state.config)
+    if not ent.features.mcp_server:
+        raise ApiError(
+            "license_required",
+            "Feature 'mcp_server' requires an active Vahak Pro, Team, or Enterprise license.",
+            status=403,
+            details={"feature": "mcp_server", "edition": ent.edition, "status": ent.status},
+        )
+    if body.wake_scheduler:
+        state.wake_scheduler()
+    if body.event_type is not None and body.object_id is not None:
+        state.hub.publish(body.org_id, body.event_type, body.object_id)
+    if body.nudge_vahan:
+        await job_available(state, body.org_id)
+    return Response(status_code=204)
+
 
 TOOLS: list[dict[str, Any]] = [
     {
@@ -1168,8 +1216,76 @@ async def handle_message(
     return _rpc_error(msg_id, -32601, f"Method not found: {method}")
 
 
+def resolve_server_url(config: Config) -> str:
+    """Resolve the local `vahak serve` base URL for optional wake-up nudges."""
+    if config.server_url:
+        return config.server_url.strip().rstrip("/")
+    try:
+        saved = config.server_url_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        saved = ""
+    if saved:
+        return saved.rstrip("/")
+    if config.public_url:
+        return config.public_url.strip().rstrip("/")
+    return DEFAULT_SERVER_URL
+
+
+async def nudge_server(
+    state: AppState,
+    org_id: UUID,
+    *,
+    client: httpx.AsyncClient | None = None,
+    event_type: str | None = None,
+    object_id: UUID | None = None,
+    nudge_vahan: bool = True,
+    wake_scheduler: bool = False,
+) -> bool:
+    """Send an optional local HTTP nudge to the running `vahak` server, failing silently."""
+    base_url = resolve_server_url(state.config)
+    if not base_url.startswith(("http://", "https://")):
+        return False
+    payload: dict[str, Any] = {
+        "org_id": str(org_id),
+        "nudge_vahan": nudge_vahan,
+        "wake_scheduler": wake_scheduler,
+    }
+    if event_type is not None:
+        payload["event_type"] = event_type
+    if object_id is not None:
+        payload["object_id"] = str(object_id)
+    headers = {"Authorization": f"Bearer {state.keys.internal_nudge_token()}"}
+    try:
+        if client is not None:
+            resp = await client.post(
+                f"{base_url}/api/internal/nudge",
+                json=payload,
+                headers=headers,
+            )
+        else:
+            async with httpx.AsyncClient(
+                timeout=NUDGE_TIMEOUT,
+                trust_env=False,
+                transport=state.nudge_transport,
+            ) as owned_client:
+                resp = await owned_client.post(
+                    f"{base_url}/api/internal/nudge",
+                    json=payload,
+                    headers=headers,
+                )
+        return 200 <= resp.status_code < 300
+    except (httpx.HTTPError, OSError, ValueError) as exc:
+        log.debug("Optional local server nudge skipped (%s): %s", base_url, exc)
+        return False
+
+
 async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
     state = AppState.open(config)
+    nudge_client = httpx.AsyncClient(
+        timeout=NUDGE_TIMEOUT,
+        trust_env=False,
+        transport=state.nudge_transport,
+    )
     try:
         async with state.db.read() as session:
             ent = await current_entitlements(session, config)
@@ -1179,6 +1295,10 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
                     f"(current: {ent.edition}, {ent.status})."
                 )
             target_org = org_id or UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
+
+        async def _nudge() -> None:
+            await nudge_server(state, target_org, client=nudge_client)
+
         for raw_line in sys.stdin:
             line = raw_line.strip()
             if not line:
@@ -1192,7 +1312,7 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
                     resp = _rpc_error(None, -32600, "Invalid Request")
                 else:
                     try:
-                        resp = await handle_message(state, target_org, None, msg)
+                        resp = await handle_message(state, target_org, None, msg, nudge=_nudge)
                     except Exception as exc:
                         log.exception("Unhandled MCP error handling %s", msg.get("method"))
                         resp = _rpc_error(msg.get("id"), -32603, f"Internal error: {exc}")
@@ -1200,6 +1320,7 @@ async def _serve_stdio_async(config: Config, org_id: UUID | None) -> None:
                 sys.stdout.write(json.dumps(resp, default=_json_default, ensure_ascii=True) + "\n")
                 sys.stdout.flush()
     finally:
+        await nudge_client.aclose()
         await state.db.dispose()
 
 

@@ -24,6 +24,7 @@ class AppState:
     s3_transport: Any = None
     alert_transport: Any = None
     seed_transport: Any = None
+    nudge_transport: Any = None
 
     def wake_scheduler(self) -> None:
         self.schedule_wake.set()

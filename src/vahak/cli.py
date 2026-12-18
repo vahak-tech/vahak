@@ -140,6 +140,19 @@ def reset_password(email: str = typer.Option(...)) -> None:
     typer.echo("Password changed. Every session of that account has ended.")
 
 
+def _local_server_url(host: str, port: int) -> str:
+    cleaned = host.strip()
+    if cleaned in ("", "0.0.0.0", "*"):
+        connect_host = "127.0.0.1"
+    elif cleaned == "::":
+        connect_host = "[::1]"
+    elif ":" in cleaned and not cleaned.startswith("["):
+        connect_host = f"[{cleaned}]"
+    else:
+        connect_host = cleaned
+    return f"http://{connect_host}:{port}"
+
+
 @app.command()
 def serve(
     host: str = "127.0.0.1",
@@ -177,7 +190,7 @@ def serve(
     if concurrency != "1":
         _fail(RuntimeError("Vahak runs as a single process; unset WEB_CONCURRENCY or set it to 1."))
     config = Config.from_env()
-    updates: dict[str, object] = {}
+    updates: dict[str, object] = {"listen_url": _local_server_url(host, port)}
     if demo is not None:
         updates["demo_mode"] = demo
     if lock_pairing is not None:
@@ -349,13 +362,22 @@ def run_mcp(
     org_id: str | None = typer.Option(
         None, "--org-id", help="Workspace UUID (defaults to the instance default org)."
     ),
+    server_url: str | None = typer.Option(
+        None,
+        "--server-url",
+        envvar="VAHAK_SERVER_URL",
+        help="Running Vahak server URL for instant Vahan wake-up nudges.",
+    ),
 ) -> None:
     """Run the Model Context Protocol (MCP) JSON-RPC server over stdio."""
     from uuid import UUID
 
     try:
         parsed_org = UUID(org_id) if org_id else None
-        mcp.serve_stdio(Config.from_env(), org_id=parsed_org)
+        config = Config.from_env()
+        if server_url is not None:
+            config = replace(config, server_url=server_url.strip() or None)
+        mcp.serve_stdio(config, org_id=parsed_org)
     except (ValueError, LicenseError) as problem:
         _fail(problem)
 

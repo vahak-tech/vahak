@@ -29,6 +29,7 @@ class Keys:
         self._pairing = _derive(master, "pairing-code")
         self._csrf = _derive(master, "csrf")
         self._storage = AESGCM(_derive(master, "storage-secrets"))
+        self._nudge = _derive(master, "internal-nudge")
 
     def pairing_code_hash(self, code: str) -> str:
         return hmac.new(self._pairing, code.encode(), hashlib.sha256).hexdigest()
@@ -36,6 +37,10 @@ class Keys:
     def csrf_token(self, session_token: str) -> str:
         """Bound to one session, so no extra column is needed."""
         return hmac.new(self._csrf, session_token.encode(), hashlib.sha256).hexdigest()
+
+    def internal_nudge_token(self) -> str:
+        """Shared local auth token derived from the master key for `vahak mcp` -> `vahak serve`."""
+        return hmac.new(self._nudge, b"vahak-internal-nudge", hashlib.sha256).hexdigest()
 
     def encrypt_secret(self, plaintext: str) -> str:
         nonce = secrets.token_bytes(12)
