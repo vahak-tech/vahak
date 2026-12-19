@@ -4,6 +4,7 @@ import { download, downloadBlob, toCsv } from "@/lib/download";
 import { AlertTriangle, ArrowLeft, Download, Eye, GitCompareArrows, Pause, Pencil, Play, Plus, RotateCcw, Square, Trash2, UploadCloud } from "lucide-react";
 import { Ago, Confirm, WriteButton, useAction } from "@/components/app/helpers";
 import { ErrorState, Figure, LoadingRows, PageHeader, Section } from "@/components/app/page";
+import { ParamsForm } from "@/components/app/params-form";
 import {
   ChangeBadge,
   ChangeFilterBar,
@@ -45,6 +46,7 @@ import {
   fetchBinary,
   fieldProblems,
   type Attempt,
+  type Bundle,
   type Device,
   type DiscoveredLink,
   type ExportRecord,
@@ -1312,51 +1314,106 @@ function CreateJobFromDiscoveredDialog({
   const [name, setName] = useState("");
   const [sourceId, setSourceId] = useState(job.source_id);
   const [sources, setSources] = useState<Source[]>([]);
+  const [bundles, setBundles] = useState<Bundle[]>([]);
+  const [bundleId, setBundleId] = useState(job.bundle_id ?? "");
   const [startNow, setStartNow] = useState(true);
-  const [paramsText, setParamsText] = useState("");
+  const [paramsObj, setParamsObj] = useState<Record<string, unknown>>({});
   const [problems, setProblems] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    let active = true;
+    const initialBundleId = job.bundle_id ?? "";
+    const initialParams = job.parameters ? { ...job.parameters } : {};
     setName("");
     setSourceId(job.source_id);
+    setBundleId(initialBundleId);
     setStartNow(true);
-    setParamsText(job.parameters && Object.keys(job.parameters).length > 0 ? JSON.stringify(job.parameters, null, 2) : "");
+    setParamsObj(initialParams);
     setProblems([]);
-    if (mode === "standalone") {
-      void api<{ sources: Source[] }>("GET", "/sources")
-        .then((res) => setSources(res.sources.filter((s) => !s.archived_at && s.instruction !== null)))
-        .catch(() => {});
+
+    void Promise.all([
+      api<{ bundles: Bundle[] }>("GET", "/bundles"),
+      api<{ sources: Source[] }>("GET", "/sources"),
+    ])
+      .then(([bundleRes, sourceRes]) => {
+        if (!active) return;
+        const activeSources = sourceRes.sources.filter((s) => !s.archived_at);
+        setBundles(bundleRes.bundles);
+        setSources(
+          activeSources.filter(
+            (s) => s.id === job.source_id || s.instruction !== null || bundleRes.bundles.length > 0,
+          ),
+        );
+        const parentSource = activeSources.find((s) => s.id === job.source_id);
+        const resolvedBundleId = initialBundleId || parentSource?.instruction?.bundle_id || "";
+        if (!initialBundleId && resolvedBundleId) {
+          setBundleId(resolvedBundleId);
+        }
+        if (
+          parentSource?.instruction &&
+          resolvedBundleId === parentSource.instruction.bundle_id
+        ) {
+          setParamsObj({
+            ...(parentSource.instruction.params ?? {}),
+            ...(job.parameters ?? {}),
+          });
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      active = false;
+    };
+  }, [open, mode, job.source_id, job.bundle_id, job.parameters]);
+
+  const effectiveSourceId = isFollowUp ? job.source_id : sourceId;
+  const activeSource = useMemo(
+    () => sources.find((s) => s.id === effectiveSourceId),
+    [sources, effectiveSourceId],
+  );
+  const sourceDefaultBundleId = activeSource?.instruction?.bundle_id ?? "";
+  const selectedBundle = useMemo(
+    () => bundles.find((b) => b.id === bundleId) ?? null,
+    [bundles, bundleId],
+  );
+
+  function handleSourceChange(nextSourceId: string) {
+    setSourceId(nextSourceId);
+    const nextSource = sources.find((s) => s.id === nextSourceId);
+    setBundleId(nextSource?.instruction?.bundle_id ?? "");
+    setParamsObj(nextSource?.instruction?.params ? { ...nextSource.instruction.params } : {});
+  }
+
+  function handleBundleChange(nextBundleId: string) {
+    setBundleId(nextBundleId);
+    if (nextBundleId && nextBundleId === sourceDefaultBundleId) {
+      setParamsObj(activeSource?.instruction?.params ? { ...activeSource.instruction.params } : {});
+    } else {
+      setParamsObj({});
     }
-  }, [open, mode, job.source_id, job.parameters]);
+  }
 
   async function submit() {
     setProblems([]);
-    let parameters: Record<string, unknown> | undefined;
-    if (paramsText.trim()) {
-      try {
-        const parsed = JSON.parse(paramsText);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          setProblems(["Parameters must be a JSON object."]);
-          return;
-        }
-        parameters = parsed as Record<string, unknown>;
-      } catch {
-        setProblems(["Parameters must be valid JSON."]);
-        return;
-      }
+    if (!bundleId && !activeSource?.instruction) {
+      setProblems(["Choose a signed script bundle for this job."]);
+      return;
     }
     setBusy(true);
     try {
-      const created = await api<Job>("POST", "/jobs", {
-        source_id: isFollowUp ? job.source_id : sourceId,
+      const payload: Record<string, unknown> = {
+        source_id: effectiveSourceId,
         urls,
         start: startNow,
-        ...(name.trim() ? { name: name.trim() } : {}),
-        ...(isFollowUp ? { parent_job_id: job.id } : {}),
-        ...(parameters ? { parameters } : {}),
-      });
+      };
+      if (name.trim()) payload.name = name.trim();
+      if (isFollowUp) payload.parent_job_id = job.id;
+      if (bundleId && bundleId !== sourceDefaultBundleId) payload.bundle_id = bundleId;
+      if (Object.keys(paramsObj).length > 0) payload.parameters = paramsObj;
+
+      const created = await api<Job>("POST", "/jobs", payload);
       toast.done(startNow ? "Job started." : "Job created in prepared state.");
       onClose();
       onCreated(created.id);
@@ -1369,10 +1426,22 @@ function CreateJobFromDiscoveredDialog({
   }
 
   const sourceItems = Object.fromEntries(sources.map((s) => [s.id, s.name]));
+  const bundleItems = useMemo(
+    () =>
+      Object.fromEntries(
+        bundles.map((b) => [
+          b.id,
+          b.id === sourceDefaultBundleId
+            ? `${b.name} v${b.version} (source default)`
+            : `${b.name} v${b.version}`,
+        ]),
+      ),
+    [bundles, sourceDefaultBundleId],
+  );
 
   return (
     <Dialog open={open} onOpenChange={(next) => !next && onClose()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{isFollowUp ? "Create follow-up job" : "Create new job"}</DialogTitle>
           <DialogDescription>
@@ -1400,12 +1469,12 @@ function CreateJobFromDiscoveredDialog({
           {!isFollowUp && sources.length > 0 && (
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="discovered-job-source" className="text-xs text-muted-foreground">
-                Source / script bundle
+                Source
               </Label>
               <Select
                 items={sourceItems}
                 value={sourceId}
-                onValueChange={(v) => v && setSourceId(v as string)}
+                onValueChange={(v) => v && handleSourceChange(v as string)}
               >
                 <SelectTrigger id="discovered-job-source" className="h-8 text-xs">
                   <SelectValue />
@@ -1421,17 +1490,42 @@ function CreateJobFromDiscoveredDialog({
             </div>
           )}
 
+          {bundles.length > 0 && (
+            <div className="flex flex-col gap-1.5">
+              <Label htmlFor="discovered-job-bundle" className="text-xs text-muted-foreground">
+                Script bundle
+              </Label>
+              <Select
+                items={bundleItems}
+                value={bundleId || null}
+                onValueChange={(v) => v && handleBundleChange(v as string)}
+              >
+                <SelectTrigger id="discovered-job-bundle" className="h-8 text-xs">
+                  <SelectValue placeholder="Choose a bundle…" />
+                </SelectTrigger>
+                <SelectContent>
+                  {bundles.map((b) => (
+                    <SelectItem key={b.id} value={b.id}>
+                      {b.id === sourceDefaultBundleId
+                        ? `${b.name} v${b.version} (source default)`
+                        : `${b.name} v${b.version}`}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
+
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="discovered-job-params" className="text-xs text-muted-foreground">
-              Run parameter overrides (optional JSON, e.g. {"{\"max_links\": 0}"} for one hop)
+            <Label className="text-xs text-muted-foreground">
+              Script parameters (optional overrides for ctx.params)
             </Label>
-            <Textarea
-              id="discovered-job-params"
-              value={paramsText}
-              onChange={(e) => setParamsText(e.target.value)}
-              placeholder='{"max_links": 0}'
-              spellCheck={false}
-              className="min-h-20 font-mono text-xs"
+            <ParamsForm
+              key={selectedBundle?.id ?? "none"}
+              schema={selectedBundle?.manifest.parameters_schema}
+              value={paramsObj}
+              onChange={setParamsObj}
+              disabled={busy}
             />
           </div>
 

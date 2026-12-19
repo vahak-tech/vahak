@@ -178,6 +178,7 @@ class NewJob(Strict):
     auto_follow_up: bool = False
     parent_job_id: UUID | None = None
     start_mode: StartMode = StartMode.after_endpoints
+    bundle_id: UUID | None = None
     parameters: dict | None = None
     on_complete_export_format: Literal["zip", "jsonl", "csv"] | None = None
     on_complete_storage_target_id: UUID | None = None
@@ -221,6 +222,7 @@ class JobChange(Strict):
     name: str | None = Field(default=None, max_length=200)
     start_mode: StartMode | None = None
     approve: bool | None = None
+    bundle_id: UUID | None = None
     parameters: dict | None = None
 
 
@@ -1081,6 +1083,7 @@ async def create_job(body: NewJob, request: Request, who: Admin = Who):
             auto_follow_up=body.auto_follow_up,
             parent_job_id=body.parent_job_id,
             start_mode=body.start_mode,
+            bundle_id=body.bundle_id,
             parameters=body.parameters,
             on_complete_export_format=body.on_complete_export_format,
             on_complete_storage_target_id=body.on_complete_storage_target_id,
@@ -1189,6 +1192,7 @@ async def patch_job(job_id: UUID, body: JobChange, request: Request, who: Admin 
             name_set="name" in body.model_fields_set,
             start_mode=body.start_mode,
             approve=body.approve,
+            bundle_id=body.bundle_id,
             parameters=body.parameters,
         )
         view = await _job_view(session, who.org_id, row)

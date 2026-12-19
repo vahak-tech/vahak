@@ -294,6 +294,7 @@ def job(
             "created_at",
         ),
         "on_complete_webhook_url": _mask_url(row.on_complete_webhook_url, read_only=read_only),
+        "bundle_id": str(row.bundle_id) if row.bundle_id else None,
         "parent_job_id": str(row.parent_job_id) if row.parent_job_id else None,
         "follow_up_job_id": str(follow_up_job_id) if follow_up_job_id else None,
         "finished_at": row.finished_at if ended else None,

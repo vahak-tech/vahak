@@ -268,3 +268,143 @@ async def test_job_rename_and_last_error_cleared_on_recovery(admin, make_job, ma
     assert recovered["status"] == "completed"
     assert recovered["last_error"] is None
     assert recovered["name"] == "Renamed Job"
+
+
+@pytest.mark.real_bundles
+async def test_cross_bundle_follow_up_and_prepared_job_bundle_override(admin, config, make_vahan):
+    import base64
+    from uuid import UUID, uuid4
+
+    from bundle_helpers import Pilot, bundle, manifest
+
+    from vahak import signing
+
+    org_id = UUID((await admin.get("/api/me")).json()["org"]["id"])
+    pilot = Pilot()
+    await signing.install(config, pilot.public)
+
+    async def upload_bundle(name: str, entry_code: str, params_schema: dict | None = None):
+        data = bundle({"script.py": entry_code})
+        env = pilot.sign(data, manifest(parameters_schema=params_schema), org=org_id)
+        res = await admin.post(
+            "/api/bundles",
+            content=data,
+            headers={
+                "X-Vahak-Signature": base64.b64encode(env.encode()).decode(),
+                "X-Vahak-Bundle-Name": name,
+            },
+        )
+        assert res.status_code == 201, res.text
+        return res.json()
+
+    feed_bundle = await upload_bundle(
+        "feed-bundle",
+        "def handle(ctx, ep): pass\n",
+        {"type": "object", "properties": {"max_items": {"type": "integer", "default": 5}}},
+    )
+    article_bundle = await upload_bundle(
+        "article-bundle",
+        "def handle(ctx, ep): ctx.save({'ok': True})\n",
+        {
+            "type": "object",
+            "properties": {"content_selector": {"type": "string", "default": "article"}},
+        },
+    )
+
+    source = (
+        await admin.post("/api/sources", json={"name": "CrossBundle", "base_url": SITE + "/feed"})
+    ).json()
+    linked = await admin.patch(
+        f"/api/sources/{source['id']}",
+        json={"bundle_id": feed_bundle["id"], "params": {"max_items": 3}},
+    )
+    assert linked.status_code == 200, linked.text
+
+    parent = (
+        await admin.post(
+            "/api/jobs",
+            json={"source_id": source["id"], "urls": [SITE + "/feed"], "start": True},
+        )
+    ).json()
+    assert parent["bundle_id"] == feed_bundle["id"]
+
+    vahan = await make_vahan()
+    g1 = (await vahan.next()).json()
+    assert g1["instruction"]["bundle_id"] == feed_bundle["id"]
+    assert g1["instruction"]["params"] == {"max_items": 3}
+    await vahan.result(
+        g1["attempt"]["id"], http_status=200, extracted_endpoints=[SITE + "/article-1"]
+    )
+
+    # Unknown bundle_id returns 404.
+    missing = await admin.post(
+        "/api/jobs",
+        json={
+            "source_id": source["id"],
+            "urls": [SITE + "/article-1"],
+            "parent_job_id": parent["id"],
+            "bundle_id": str(uuid4()),
+        },
+    )
+    assert missing.status_code == 404
+
+    # Cross-bundle follow-up uses article_bundle without inheriting feed_bundle's params.
+    follow = await admin.post(
+        "/api/jobs",
+        json={
+            "source_id": source["id"],
+            "urls": [SITE + "/article-1"],
+            "parent_job_id": parent["id"],
+            "bundle_id": article_bundle["id"],
+            "parameters": {"content_selector": "main"},
+            "start": True,
+        },
+    )
+    assert follow.status_code == 201, follow.text
+    follow_json = follow.json()
+    assert follow_json["bundle_id"] == article_bundle["id"]
+    assert follow_json["parameters"] == {"content_selector": "main"}
+
+    g2 = (await vahan.next()).json()
+    assert g2["job"]["id"] == follow_json["id"]
+    assert g2["instruction"]["bundle_id"] == article_bundle["id"]
+    assert g2["instruction"]["params"] == {"content_selector": "main"}
+    assert "max_items" not in g2["instruction"]["params"]
+    await vahan.result(g2["attempt"]["id"], http_status=200)
+
+    # Patching a prepared auto-created follow-up job can also switch bundles.
+    p2 = (
+        await admin.post(
+            "/api/jobs",
+            json={
+                "source_id": source["id"],
+                "urls": [SITE + "/feed-2"],
+                "auto_follow_up": True,
+                "start": True,
+            },
+        )
+    ).json()
+    g3 = (await vahan.next()).json()
+    await vahan.result(
+        g3["attempt"]["id"], http_status=200, extracted_endpoints=[SITE + "/article-2"]
+    )
+    auto_child = next(
+        j for j in (await admin.get("/api/jobs")).json()["jobs"] if j["parent_job_id"] == p2["id"]
+    )
+    assert auto_child["bundle_id"] == feed_bundle["id"]
+
+    patched = await admin.patch(
+        f"/api/jobs/{auto_child['id']}",
+        json={
+            "bundle_id": article_bundle["id"],
+            "parameters": {"content_selector": "body"},
+            "approve": True,
+        },
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["bundle_id"] == article_bundle["id"]
+    assert patched.json()["status"] == "queued"
+
+    g4 = (await vahan.next()).json()
+    assert g4["instruction"]["bundle_id"] == article_bundle["id"]
+    assert g4["instruction"]["params"] == {"content_selector": "body"}

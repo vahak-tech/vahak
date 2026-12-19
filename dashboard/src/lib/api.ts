@@ -95,6 +95,7 @@ export type Job = {
   source_name: string;
   name: string | null;
   auto_follow_up?: boolean;
+  bundle_id?: string | null;
   parent_job_id: string | null;
   follow_up_job_id?: string | null;
   start_mode: "after_endpoints" | "as_they_arrive";

@@ -7,12 +7,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from vahak.api.errors import ApiError, not_found
 from vahak.ids import utcnow
-from vahak.models import Attempt, Job, JobDiscoveredLink, JobTarget, Source
+from vahak.models import Attempt, Bundle, Job, JobDiscoveredLink, JobTarget, Source
 from vahak.services import commands, tags, trail
 from vahak.services.access import get_owned, owned
 from vahak.services.urls import check_url
 from vahak_protocol.common import JobStatus, StartMode
 from vahak_protocol.errors import ErrorCode
+from vahak_protocol.sandbox import BundleRef
 
 MAX_DISCOVERY_DEPTH = 10
 
@@ -257,6 +258,37 @@ def _effective_instruction(
     return {**instruction, "params": merged}, params
 
 
+async def _resolve_job_instruction(
+    session: AsyncSession,
+    org_id: UUID,
+    source: Source,
+    *,
+    bundle_id: UUID | None,
+    parameters: dict | None,
+) -> tuple[dict | None, int | None, UUID | None, dict]:
+    """Resolve effective bundle instruction, version, bundle_id, and parameters for a job."""
+    if bundle_id is not None:
+        bundle = await get_owned(session, Bundle, org_id, bundle_id)
+        if source.instruction and str(bundle.id) == str(source.instruction.get("bundle_id")):
+            base_instruction = source.instruction
+        else:
+            base_instruction = BundleRef(
+                bundle_id=bundle.id,
+                sha256=bundle.sha256,
+                version=bundle.version,
+                entrypoint=bundle.manifest["entrypoint"],
+                params={},
+            ).model_dump(mode="json")
+        instr_version: int | None = bundle.version
+        resolved_bundle_id: UUID | None = bundle.id
+    else:
+        base_instruction = source.instruction
+        instr_version = source.instruction_version
+        resolved_bundle_id = UUID(source.instruction["bundle_id"]) if source.instruction else None
+    eff_instr, eff_params = _effective_instruction(base_instruction, parameters)
+    return eff_instr, instr_version, resolved_bundle_id, eff_params
+
+
 async def create(
     session: AsyncSession,
     org_id: UUID,
@@ -269,6 +301,7 @@ async def create(
     auto_follow_up: bool = False,
     parent_job_id: UUID | None = None,
     start_mode: StartMode = StartMode.after_endpoints,
+    bundle_id: UUID | None = None,
     parameters: dict | None = None,
     schedule_id: UUID | None = None,
     on_complete_export_format: str | None = None,
@@ -319,7 +352,24 @@ async def create(
                 existing.name = clean_name
             if auto_follow_up:
                 existing.auto_follow_up = True
-            if parameters is not None:
+            if bundle_id is not None:
+                (
+                    eff_instr,
+                    instr_version,
+                    resolved_bundle_id,
+                    eff_params,
+                ) = await _resolve_job_instruction(
+                    session,
+                    org_id,
+                    source,
+                    bundle_id=bundle_id,
+                    parameters=parameters,
+                )
+                existing.instruction = eff_instr
+                existing.instruction_version = instr_version
+                existing.bundle_id = resolved_bundle_id
+                existing.parameters = eff_params
+            elif parameters is not None:
                 eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
                 existing.instruction = eff_instr
                 existing.parameters = eff_params
@@ -347,7 +397,13 @@ async def create(
     elif not urls:
         raise ApiError(ErrorCode.invalid_request, "Give at least one endpoint URL.")
     urls = clean_urls(urls) if urls else []
-    eff_instr, eff_params = _effective_instruction(source.instruction, parameters)
+    eff_instr, instr_version, resolved_bundle_id, eff_params = await _resolve_job_instruction(
+        session,
+        org_id,
+        source,
+        bundle_id=bundle_id,
+        parameters=parameters,
+    )
     if parent_job is not None:
         (
             on_complete_export_format,
@@ -361,7 +417,7 @@ async def create(
             webhook_url=on_complete_webhook_url,
             webhook_secret_ciphertext=on_complete_webhook_secret_ciphertext,
         )
-    # The instruction is a bundle reference, copied from the source's default with job overrides.
+    # The instruction is a bundle reference, from the explicit per-job bundle or the source default.
     job = Job(
         org_id=org_id,
         source_id=source_id,
@@ -370,8 +426,8 @@ async def create(
         auto_follow_up=auto_follow_up,
         requested_by_user_id=user_id,
         instruction=eff_instr,
-        instruction_version=source.instruction_version,
-        bundle_id=UUID(source.instruction["bundle_id"]) if source.instruction else None,
+        instruction_version=instr_version,
+        bundle_id=resolved_bundle_id,
         start_mode=start_mode.value,
         parameters=eff_params,
         schedule_id=schedule_id,
@@ -402,9 +458,10 @@ async def configure(
     name_set: bool = False,
     start_mode: StartMode | None = None,
     approve: bool | None = None,
+    bundle_id: UUID | None = None,
     parameters: dict | None = None,
 ) -> Job:
-    if start_mode is None and approve is None and parameters is None:
+    if start_mode is None and approve is None and bundle_id is None and parameters is None:
         if name_set:
             job.name = _normalize_name(name)
         return job
@@ -414,14 +471,37 @@ async def configure(
         job.name = _normalize_name(name)
     if start_mode is not None:
         job.start_mode = start_mode.value
-    if parameters is not None:
+    if bundle_id is not None:
         source = await get_owned(session, Source, job.org_id, job.source_id)
-        base_instr = source.instruction if source.instruction else job.instruction
+        eff_params_in = parameters if parameters is not None else (job.parameters or {})
+        eff_instr, instr_version, resolved_bundle_id, eff_params = await _resolve_job_instruction(
+            session,
+            job.org_id,
+            source,
+            bundle_id=bundle_id,
+            parameters=eff_params_in,
+        )
+        job.instruction = eff_instr
+        job.instruction_version = instr_version
+        job.bundle_id = resolved_bundle_id
+        job.parameters = eff_params
+    elif parameters is not None:
+        source = await get_owned(session, Source, job.org_id, job.source_id)
+        same_as_source = (
+            source.instruction is not None
+            and job.bundle_id is not None
+            and str(job.bundle_id) == str(source.instruction.get("bundle_id"))
+        )
+        base_instr = (
+            source.instruction
+            if same_as_source
+            else ({**(job.instruction or {}), "params": {}} if job.instruction else None)
+        )
         eff_instr, eff_params = _effective_instruction(base_instr, parameters)
         job.parameters = eff_params
         if eff_instr is not None:
             job.instruction = eff_instr
-    if approve or start_mode is not None or parameters is not None:
+    if approve or start_mode is not None or bundle_id is not None or parameters is not None:
         job.requested_by_user_id = job.requested_by_user_id or user_id
     if job.parent_job_id is not None:
         parent = await get_owned(session, Job, job.org_id, job.parent_job_id)

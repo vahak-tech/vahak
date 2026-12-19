@@ -222,6 +222,7 @@ TOOLS: list[dict[str, Any]] = [
                 "start": {"type": "boolean"},
                 "name": {"type": "string"},
                 "parent_job_id": {"type": "string"},
+                "bundle_id": {"type": "string"},
                 "parameters": {"type": "object"},
                 "target_tags": {"type": "array", "items": {"type": "string"}},
                 "fanout_mode": {"type": "string", "enum": ["any_one", "per_tag"]},
@@ -824,6 +825,7 @@ async def _call_tool(
             job_name = str(args["name"]) if args.get("name") is not None else None
             parent_raw = args.get("parent_job_id")
             parent_job_id = UUID(str(parent_raw)) if parent_raw else None
+            bundle_id = _parse_optional_uuid(args.get("bundle_id"), field_name="bundle_id")
             params = args.get("parameters")
             target_tags = (
                 [str(t) for t in args["target_tags"]]
@@ -859,6 +861,7 @@ async def _call_tool(
                     name=job_name,
                     parent_job_id=parent_job_id,
                     start_mode=StartMode.after_endpoints,
+                    bundle_id=bundle_id,
                     parameters=params,
                     on_complete_export_format=fmt,
                     on_complete_storage_target_id=tgt_id,
