@@ -4,6 +4,21 @@ All notable changes to `vahak` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this package adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.3] - 2026-12-20
+
+MCP server upgrades (17 tools), cross-bundle follow-up jobs, automated Linux installer, and CLI polish (`vahak-protocol` `2.0`–`2.1`).
+
+### Added
+- **Automated Linux Production Installer (`deploy/install.sh`, `deploy/RUNBOOK.md`):** Added interactive and `--non-interactive` setup for Ubuntu/Debian and Fedora/RHEL (Docker Compose or native `systemd` + Caddy HTTPS, SQLite/PostgreSQL/Turso, admin/key provisioning, and optional clean wipe).
+- **Pro MCP Server Upgrades (`vahak.commercial.mcp`, `17` tools):** Added `update_source`, multi-artifact ZIP unpacking in `get_page_content`, `discovered_links` and `parent_job_id` follow-up support, bundle/source metadata inspection, and an optional local HTTP nudge from `vahak mcp` stdio so idle Vahans wake immediately without waiting up to `MAX_IDLE_S`.
+- **Cross-Bundle Follow-Up Jobs & Discovery UX (`services.jobs`, `dashboard/`):** Added per-job `bundle_id` overrides and `<ParamsForm>` inside `CreateJobFromDiscoveredDialog`, user-controlled discovered links, custom job names, and recovery error clearing.
+- **CLI Port Availability Check (`vahak.cli`):** `vahak serve` now checks port binding up front and exits with a clear error suggesting `--port` when the target port is already in use.
+- **License & Editions UI (`dashboard/`):** Updated feature labels and added an Editions & Pricing comparison section on `/license`.
+
+### Changed & Fixed
+- **MCP UTF-8 Safety:** Enforced UTF-8 stdio JSON-RPC streams in `vahak mcp` and added `PYTHONUTF8`/`PYTHONIOENCODING` guidance in the MCP setup modal for Windows clients.
+- **Starter Recipes & Migrate Output (`vahak.recipes`, `vahak.cli`):** Aligned recipe scripts with `Context.params` and `Context.fetch(url)` and clarified `vahak migrate` output messages.
+
 ## [0.3.2] - 2026-12-11
 
 Coordinator Docker deployment packaging and documentation updates (`vahak-protocol` `2.0`–`2.1`).
