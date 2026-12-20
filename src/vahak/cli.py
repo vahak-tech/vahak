@@ -1,7 +1,10 @@
 """The ``vahak`` command."""
 
+import contextlib
+import errno
 import logging
 import os
+import socket
 from dataclasses import replace
 from pathlib import Path
 from uuid import UUID
@@ -153,6 +156,52 @@ def _local_server_url(host: str, port: int) -> str:
     return f"http://{connect_host}:{port}"
 
 
+def _is_addr_in_use(problem: OSError) -> bool:
+    return problem.errno == errno.EADDRINUSE or getattr(problem, "winerror", None) == 10048
+
+
+def _port_in_use_message(host: str, port: int) -> str:
+    alt_port = 8080 if port != 8080 else 8081
+    return (
+        f"Port {port} on {host} is already in use. "
+        f"Stop the conflicting process or pass --port "
+        f"(e.g. `vahak serve --host {host} --port {alt_port}`)."
+    )
+
+
+def _ensure_port_available(host: str, port: int) -> None:
+    """Probe whether the target listen port can be bound before creating the app."""
+    if port <= 0:
+        return
+    try:
+        infos = socket.getaddrinfo(
+            host or None,
+            port,
+            socket.AF_UNSPEC,
+            socket.SOCK_STREAM,
+            0,
+            socket.AI_PASSIVE,
+        )
+    except OSError as problem:
+        _fail(OSError(f"Could not resolve {host}:{port}: {problem}"))
+        return
+    for family, socktype, proto, _, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if os.name == "posix":
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            if family == socket.AF_INET6:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            sock.bind(sockaddr)
+        except OSError as problem:
+            if _is_addr_in_use(problem):
+                _fail(OSError(_port_in_use_message(host, port)))
+            _fail(OSError(f"Could not bind {host}:{port}: {problem}"))
+        finally:
+            sock.close()
+
+
 @app.command()
 def serve(
     host: str = "127.0.0.1",
@@ -204,20 +253,26 @@ def serve(
             updates["docs_url"] = cleaned_docs
     if updates:
         config = replace(config, **updates)
+    _ensure_port_available(host, port)
     try:
         application = create_app(config)
     except RuntimeError as problem:
         _fail(problem)
     # proxy_headers stays off: client addresses come only from trusted_proxies.
-    uvicorn.run(
-        application,
-        host=host,
-        port=port,
-        workers=1,
-        proxy_headers=False,
-        server_header=False,
-        timeout_graceful_shutdown=5,
-    )
+    try:
+        uvicorn.run(
+            application,
+            host=host,
+            port=port,
+            workers=1,
+            proxy_headers=False,
+            server_header=False,
+            timeout_graceful_shutdown=5,
+        )
+    except OSError as problem:
+        if _is_addr_in_use(problem):
+            _fail(OSError(_port_in_use_message(host, port)))
+        _fail(OSError(f"Could not bind {host}:{port}: {problem}"))
 
 
 @keys_app.command("generate")
