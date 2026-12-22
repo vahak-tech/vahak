@@ -543,12 +543,52 @@ else
     mkdir -p /opt/vahak
     uv venv --python "$(command -v python3)" /opt/vahak
   fi
-  uv pip install --upgrade --python /opt/vahak/bin/python "${PKG_SPEC}"
-  ln -sf /opt/vahak/bin/vahak /usr/local/bin/vahak
+  if [[ -n "${REPO_ROOT}" ]]; then
+    uv pip install --upgrade --reinstall-package vahak --python /opt/vahak/bin/python "${PKG_SPEC}"
+  else
+    uv pip install --upgrade --python /opt/vahak/bin/python "${PKG_SPEC}"
+  fi
 
-  info "Writing 0600 /etc/vahak/vahak.env (without plaintext passwords)..."
+  info "Installing /usr/local/bin/vahak wrapper (auto-loads /etc/vahak/vahak.env and runs as vahak)..."
+  cat >/usr/local/bin/vahak <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="${VAHAK_ENV_FILE:-/etc/vahak/vahak.env}"
+VAHAK_BIN="/opt/vahak/bin/vahak"
+
+if [[ -z "${VAHAK_DATA_DIR:-}" && -f "${ENV_FILE}" ]]; then
+  if [[ ! -r "${ENV_FILE}" ]]; then
+    printf 'Vahak is installed as a system service (/var/lib/vahak).\n' >&2
+    printf 'Run with: sudo vahak %s\n' "$*" >&2
+    printf '(Or set VAHAK_DATA_DIR=./my-data for a separate local instance.)\n' >&2
+    exit 1
+  fi
+  while IFS='=' read -r k v; do
+    [[ -z "${k}" || "${k}" == \#* ]] && continue
+    if [[ -z "${!k+x}" ]]; then
+      export "${k}=${v}"
+    fi
+  done < "${ENV_FILE}"
+fi
+
+if [[ "${EUID}" -eq 0 ]] && id vahak >/dev/null 2>&1 && [[ "${VAHAK_DATA_DIR:-/var/lib/vahak}" == "/var/lib/vahak" ]]; then
+  export HOME="/var/lib/vahak"
+  if command -v runuser >/dev/null 2>&1; then
+    exec runuser -u vahak -- "${VAHAK_BIN}" "$@"
+  fi
+  exec sudo -E -u vahak "${VAHAK_BIN}" "$@"
+fi
+
+exec "${VAHAK_BIN}" "$@"
+EOF
+  chmod 0755 /usr/local/bin/vahak
+
+  info "Writing 0640 /etc/vahak/vahak.env (root:vahak, without plaintext passwords)..."
+  chown root:vahak /etc/vahak
+  chmod 0755 /etc/vahak
   (
-    umask 077
+    umask 027
     cat >/etc/vahak/vahak.env <<EOF
 VAHAK_DATA_DIR=/var/lib/vahak
 VAHAK_PUBLIC_URL=${VAHAK_PUBLIC_URL}
@@ -557,37 +597,22 @@ VAHAK_DATABASE_AUTH_TOKEN=${VAHAK_DATABASE_AUTH_TOKEN}
 VAHAK_DATABASE_SSL_MODE=${VAHAK_DATABASE_SSL_MODE}
 EOF
   )
-  chmod 0600 /etc/vahak/vahak.env
-
-  run_vahak() {
-    sudo -u vahak env \
-      VAHAK_DATA_DIR=/var/lib/vahak \
-      VAHAK_PUBLIC_URL="${VAHAK_PUBLIC_URL}" \
-      VAHAK_DATABASE_URL="${VAHAK_DATABASE_URL}" \
-      VAHAK_DATABASE_AUTH_TOKEN="${VAHAK_DATABASE_AUTH_TOKEN}" \
-      VAHAK_DATABASE_SSL_MODE="${VAHAK_DATABASE_SSL_MODE}" \
-      /opt/vahak/bin/vahak "$@"
-  }
+  chown root:vahak /etc/vahak/vahak.env
+  chmod 0640 /etc/vahak/vahak.env
 
   info "Running database migrations and initial admin setup..."
-  sudo -u vahak env \
-    VAHAK_DATA_DIR=/var/lib/vahak \
-    VAHAK_PUBLIC_URL="${VAHAK_PUBLIC_URL}" \
-    VAHAK_DATABASE_URL="${VAHAK_DATABASE_URL}" \
-    VAHAK_DATABASE_AUTH_TOKEN="${VAHAK_DATABASE_AUTH_TOKEN}" \
-    VAHAK_DATABASE_SSL_MODE="${VAHAK_DATABASE_SSL_MODE}" \
-    VAHAK_ADMIN_EMAIL="${VAHAK_ADMIN_EMAIL}" \
+  VAHAK_ADMIN_EMAIL="${VAHAK_ADMIN_EMAIL}" \
     VAHAK_ADMIN_PASSWORD="${VAHAK_ADMIN_PASSWORD}" \
-    /opt/vahak/bin/vahak migrate
+    /usr/local/bin/vahak migrate
   unset VAHAK_ADMIN_PASSWORD
 
   info "Configuring trusted proxies (127.0.0.1 ::1)..."
-  run_vahak admin trusted-proxies 127.0.0.1 ::1
+  /usr/local/bin/vahak admin trusted-proxies 127.0.0.1 ::1
 
   if [[ "${VAHAK_GENERATE_PILOT_KEY}" -eq 1 ]]; then
     if [[ ! -f /var/lib/vahak/pilot.key ]]; then
       info "Generating /var/lib/vahak/pilot.key..."
-      run_vahak keys generate --out /var/lib/vahak/pilot.key
+      /usr/local/bin/vahak keys generate --out /var/lib/vahak/pilot.key
     else
       printf '/var/lib/vahak/pilot.key already exists; skipping.\n'
     fi
@@ -641,12 +666,23 @@ EOF
   install -m 0644 "${SERVICE_TMP}" /etc/systemd/system/vahak.service
   rm -f "${SERVICE_TMP}"
 
-  if [[ "${VAHAK_DB_MODE}" == "sqlite" && -n "${REPO_ROOT}" ]]; then
-    mkdir -p /opt/vahak/deploy /var/backups/vahak
-    chown vahak:vahak /var/backups/vahak
-    install -m 0755 "${REPO_ROOT}/deploy/backup.sh" /opt/vahak/deploy/backup.sh
-    install -m 0644 "${REPO_ROOT}/deploy/vahak-backup.service" /etc/systemd/system/vahak-backup.service
-    install -m 0644 "${REPO_ROOT}/deploy/vahak-backup.timer" /etc/systemd/system/vahak-backup.timer
+  if [[ -n "${REPO_ROOT}" ]]; then
+    mkdir -p /opt/vahak/deploy
+    if [[ -f "${REPO_ROOT}/deploy/upgrade.sh" ]]; then
+      install -m 0755 "${REPO_ROOT}/deploy/upgrade.sh" /opt/vahak/deploy/upgrade.sh
+      ln -sf /opt/vahak/deploy/upgrade.sh /usr/local/bin/vahak-upgrade
+    fi
+    if [[ -f "${REPO_ROOT}/deploy/uninstall.sh" ]]; then
+      install -m 0755 "${REPO_ROOT}/deploy/uninstall.sh" /opt/vahak/deploy/uninstall.sh
+      ln -sf /opt/vahak/deploy/uninstall.sh /usr/local/bin/vahak-uninstall
+    fi
+    if [[ "${VAHAK_DB_MODE}" == "sqlite" ]]; then
+      mkdir -p /var/backups/vahak
+      chown vahak:vahak /var/backups/vahak
+      install -m 0755 "${REPO_ROOT}/deploy/backup.sh" /opt/vahak/deploy/backup.sh
+      install -m 0644 "${REPO_ROOT}/deploy/vahak-backup.service" /etc/systemd/system/vahak-backup.service
+      install -m 0644 "${REPO_ROOT}/deploy/vahak-backup.timer" /etc/systemd/system/vahak-backup.timer
+    fi
   fi
 
   systemctl daemon-reload
@@ -664,4 +700,11 @@ fi
 
 info "Vahak installation complete."
 printf 'Dashboard URL: %s\n' "${VAHAK_PUBLIC_URL}"
+if [[ "${VAHAK_DEPLOY_MODE}" == "systemd" ]]; then
+  printf 'Useful commands:\n'
+  printf '  sudo vahak status           # inspect instance, keys, devices, and license\n'
+  printf '  sudo vahak pairing create   # generate a worker pairing code\n'
+  printf '  sudo vahak-upgrade          # safely back up and upgrade Vahak\n'
+  printf '  sudo vahak-uninstall        # cleanly remove Vahak (keeps data unless --purge-data)\n'
+fi
 printf 'Note: To configure public read-only demo mode manually later, see deploy/RUNBOOK.md.\n'

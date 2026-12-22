@@ -22,14 +22,18 @@ sudo VAHAK_DEPLOY_MODE=docker VAHAK_DOMAIN=demo.vahak.tech VAHAK_DB_MODE=sqlite 
 1. **Collects configuration:** Deployment mode (`docker` Compose or native `systemd`), public domain (`VAHAK_PUBLIC_URL=https://<domain>`), optional `/etc/caddy/Caddyfile` HTTPS reverse proxy, database backend (`sqlite`, managed/external `postgres`, bundled Docker `postgres`, or `turso`), initial admin user (`VAHAK_ADMIN_EMAIL` / hidden `VAHAK_ADMIN_PASSWORD`), and whether to generate `pilot.key` on the server.
 2. **Builds missing dashboard assets:** Inside a fresh git clone without `src/vahak/dashboard/static/index.html`, builds `dashboard/` automatically (temporarily downloading Node.js `v24.11.1` if `node >= 22.23.4` is not installed, then removing the temp directory).
 3. **Installs & configures the runtime:**
-   - **Native `systemd` mode:** Creates the unprivileged system user `vahak` (`--home /var/lib/vahak --shell /usr/sbin/nologin`) owning `/var/lib/vahak` (`VAHAK_DATA_DIR`), installs `uv` and `vahak[postgres,turso]` into the `/opt/vahak` virtualenv (prompting to wipe or upgrade in-place if `/opt/vahak` already exists; `/var/lib/vahak` data is preserved), symlinks `/usr/local/bin/vahak -> /opt/vahak/bin/vahak`, writes `0600` `/etc/vahak/vahak.env` (without storing plaintext passwords), runs `vahak migrate` + `trusted-proxies 127.0.0.1 ::1`, installs/starts `vahak.service` (plus `vahak-backup.timer` & `/var/backups/vahak` for SQLite), and configures Caddy with `apt` lock waiting (`DPkg::Lock::Timeout=120`).
+   - **Native `systemd` mode:** Creates the unprivileged system user `vahak` (`--home /var/lib/vahak --shell /usr/sbin/nologin`) owning `/var/lib/vahak` (`VAHAK_DATA_DIR`), installs `uv` and `vahak[postgres,turso]` into `/opt/vahak`, installs a `/usr/local/bin/vahak` wrapper (which loads `/etc/vahak/vahak.env` and drops privileges to `vahak` automatically when run via `sudo vahak ...`), links `vahak-upgrade` and `vahak-uninstall`, writes `0640` `root:vahak` `/etc/vahak/vahak.env` (without plaintext passwords), runs `vahak migrate` + `trusted-proxies 127.0.0.1 ::1`, installs/starts `vahak.service` (plus `vahak-backup.timer` & `/var/backups/vahak` for SQLite), and configures Caddy with `apt` lock waiting (`DPkg::Lock::Timeout=120`).
    - **Docker Compose mode:** Installs Docker + Compose plugin if missing, writes `0600` `.env`, starts the non-root `vahak` container (`VAHAK_DATA_DIR=/data`, plus `postgres:16-alpine` under `--profile postgres` when chosen), scrubs `VAHAK_ADMIN_PASSWORD` from `.env` once `/healthz` passes, sets `trusted-proxies`, and optionally generates `/data/pilot.key`.
 4. **Creates initial accounts & keys:** Creates only the single initial admin login (`VAHAK_ADMIN_EMAIL`) via `vahak migrate` and optionally creates `pilot.key`. Read-only demo mode is configured manually afterward (Section 4).
 
-> **Running CLI commands after native `systemd` install:** Because `/var/lib/vahak` is owned by the `vahak` system user, run post-install CLI commands as `vahak` with `VAHAK_DATA_DIR=/var/lib/vahak`:
+> **Running CLI commands after native `systemd` install:** `/usr/local/bin/vahak` automatically reads `/etc/vahak/vahak.env` (DB URL, data dir `/var/lib/vahak`) and runs as the `vahak` user when invoked with `sudo`:
 > ```sh
-> sudo -u vahak env VAHAK_DATA_DIR=/var/lib/vahak vahak admin add-demo --email viewer@example.org
+> sudo vahak status
+> sudo vahak pairing create
+> sudo vahak admin add-demo --email viewer@example.org
 > ```
+>
+> **Upgrading & uninstalling:** Run `sudo vahak-upgrade` (or `sudo bash deploy/upgrade.sh`) to back up SQLite, upgrade `/opt/vahak`, migrate, and restart `vahak.service`. Run `sudo vahak-uninstall` (or `sudo bash deploy/uninstall.sh`) to remove the service cleanly (add `--purge-data` only if you want to delete `/var/lib/vahak`, `/etc/vahak`, and `/var/backups/vahak`).
 
 ## 1. The machine
 

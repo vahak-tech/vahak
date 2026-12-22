@@ -12,11 +12,11 @@ from uuid import UUID
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from vahak.config import Config
 from vahak.db import Database
-from vahak.models import Device, User
+from vahak.models import Bundle, Device, User
 from vahak.services import bundles, commands, settings, trail
 from vahak.services.access import owned
 from vahak_protocol.common import CommandType
@@ -290,5 +290,22 @@ async def add_bundle(config: Config, name: str, data: bytes, envelope: str) -> d
                 sha256=row.sha256,
             )
             return bundles.view(row)
+    finally:
+        await db.dispose()
+
+
+async def next_bundle_version(config: Config, name: str) -> int:
+    """Return the next integer version for bundles sharing ``name``."""
+    db = Database.from_config(config)
+    try:
+        async with db.read() as session:
+            org_id = UUID(await settings.get(session, settings.DEFAULT_ORG_ID))
+            current = await session.scalar(
+                select(func.max(Bundle.version)).where(
+                    Bundle.org_id == org_id,
+                    Bundle.name == name,
+                )
+            )
+            return int(current or 0) + 1
     finally:
         await db.dispose()
