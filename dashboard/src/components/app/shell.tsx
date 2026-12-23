@@ -43,7 +43,7 @@ import { ThemeToggle } from "./theme-toggle";
 
 export function Banner() {
   return (
-    <p className="shrink-0 border-b border-border bg-secondary px-4 py-1.5 text-center text-sm text-secondary-foreground">
+    <p className="shrink-0 border-b border-border bg-secondary px-3 py-1 text-center text-xs text-secondary-foreground sm:px-4 sm:py-1.5 sm:text-sm">
       Vahak is polite by design: it honours robots.txt, and it does not rotate proxies or hide traffic.
     </p>
   );
@@ -67,21 +67,24 @@ type NavItem = {
   end?: boolean;
   count?: "devices" | "jobs" | "hosts";
   key: string;
+  group: "Fleet" | "Automation" | "System";
 };
 
 const NAV: NavItem[] = [
-  { to: "/", label: "Overview", icon: LayoutDashboard, key: "o", end: true },
-  { to: "/devices", label: "Devices", icon: Monitor, key: "d", count: "devices" },
-  { to: "/sources", label: "Sources", icon: Globe, key: "s" },
-  { to: "/bundles", label: "Bundles", icon: PackageCheck, key: "b" },
-  { to: "/jobs", label: "Jobs", icon: ListChecks, key: "j", count: "jobs" },
-  { to: "/schedules", label: "Schedules", icon: CalendarClock, key: "r" },
-  { to: "/hosts", label: "Hosts", icon: ShieldAlert, key: "h", count: "hosts" },
-  { to: "/storage", label: "Storage", icon: HardDrive, key: "t" },
-  { to: "/alerts", label: "Alerts", icon: Bell, key: "a" },
-  { to: "/events", label: "Events", icon: ScrollText, key: "e" },
-  { to: "/license", label: "License", icon: KeyRound, key: "l" },
+  { to: "/", label: "Overview", icon: LayoutDashboard, key: "o", end: true, group: "Fleet" },
+  { to: "/devices", label: "Devices", icon: Monitor, key: "d", count: "devices", group: "Fleet" },
+  { to: "/sources", label: "Sources", icon: Globe, key: "s", group: "Fleet" },
+  { to: "/bundles", label: "Bundles", icon: PackageCheck, key: "b", group: "Fleet" },
+  { to: "/jobs", label: "Jobs", icon: ListChecks, key: "j", count: "jobs", group: "Fleet" },
+  { to: "/schedules", label: "Schedules", icon: CalendarClock, key: "r", group: "Automation" },
+  { to: "/hosts", label: "Hosts", icon: ShieldAlert, key: "h", count: "hosts", group: "Automation" },
+  { to: "/storage", label: "Storage", icon: HardDrive, key: "t", group: "Automation" },
+  { to: "/alerts", label: "Alerts", icon: Bell, key: "a", group: "Automation" },
+  { to: "/events", label: "Events", icon: ScrollText, key: "e", group: "System" },
+  { to: "/license", label: "License", icon: KeyRound, key: "l", group: "System" },
 ];
+
+const NAV_GROUPS: ("Fleet" | "Automation" | "System")[] = ["Fleet", "Automation", "System"];
 
 function useNavCounts() {
   const { data } = useQuery(
@@ -127,51 +130,62 @@ function OfflineNotice() {
 function NavItems({ onNavigate }: { onNavigate?: () => void }) {
   const counts = useNavCounts();
   return (
-    <nav aria-label="Screens" className="flex flex-col gap-0.5">
-      {NAV.map((item) => {
-        const n = item.count ? counts?.[item.count] : undefined;
-        return (
-          <NavLink
-            key={item.to}
-            to={item.to}
-            end={item.end ?? false}
-            onClick={onNavigate}
-            className={({ isActive }) =>
-              cn(
-                "flex h-9 items-center gap-3 rounded-md px-3 text-sm transition-colors",
-                isActive
-                  ? "bg-rail-active font-medium text-rail-foreground"
-                  : "text-rail-muted hover:bg-rail-active/60 hover:text-rail-foreground",
-              )
-            }
-          >
-            <item.icon aria-hidden className="size-4 shrink-0" />
-            <span className="flex-1">{item.label}</span>
-            {n ? (
-              <span
-                className={cn(
-                  "min-w-5 rounded-full px-1.5 text-center text-xs tabular-nums",
-                  item.count === "jobs" ? "bg-rail-border text-rail-foreground" : "bg-warn-soft text-warn",
-                )}
-                aria-label={`${n} ${item.count === "devices" ? "waiting for approval" : item.count === "jobs" ? "active" : "backing off or blocked"}`}
+    <nav aria-label="Screens" className="flex flex-col gap-4">
+      {NAV_GROUPS.map((group) => (
+        <div key={group} className="flex flex-col gap-0.5">
+          <div className="px-3 pb-1 text-[11px] font-medium tracking-wider text-rail-muted/75 uppercase">
+            {group}
+          </div>
+          {NAV.filter((item) => item.group === group).map((item) => {
+            const n = item.count ? counts?.[item.count] : undefined;
+            return (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end ?? false}
+                onClick={onNavigate}
+                className={({ isActive }) =>
+                  cn(
+                    "flex h-9 items-center gap-3 rounded-md px-3 text-sm transition-colors",
+                    isActive
+                      ? "bg-rail-active font-medium text-rail-foreground"
+                      : "text-rail-muted hover:bg-rail-active/60 hover:text-rail-foreground",
+                  )
+                }
               >
-                {n}
-              </span>
-            ) : null}
-          </NavLink>
-        );
-      })}
+                <item.icon aria-hidden className="size-4 shrink-0" />
+                <span className="flex-1">{item.label}</span>
+                {n ? (
+                  <span
+                    className={cn(
+                      "min-w-5 rounded-full px-1.5 text-center text-xs tabular-nums",
+                      item.count === "jobs" ? "bg-rail-border text-rail-foreground" : "bg-warn-soft text-warn",
+                    )}
+                    aria-label={`${n} ${item.count === "devices" ? "waiting for approval" : item.count === "jobs" ? "active" : "backing off or blocked"}`}
+                  >
+                    {n}
+                  </span>
+                ) : null}
+              </NavLink>
+            );
+          })}
+        </div>
+      ))}
     </nav>
   );
 }
 
 function RailBody({ onNavigate }: { onNavigate?: () => void }) {
   const { me } = useSession();
+  const edition = me.entitlements?.edition ?? "community";
   return (
-    <div className="flex h-full flex-col gap-6 p-3">
+    <div className="flex h-full flex-col gap-5 p-3">
       <div className="flex items-center gap-2.5 px-3 pt-2 text-rail-foreground">
         <Mark className="text-good" />
         <span className="text-lg font-semibold tracking-tight">Vahak</span>
+        <span className="ml-auto rounded border border-rail-border px-1.5 py-0.5 font-mono text-[10px] tracking-wide text-rail-muted uppercase">
+          {edition}
+        </span>
       </div>
       <NavItems onNavigate={onNavigate} />
       <div className="mt-auto border-t border-rail-border px-3 pt-3 text-xs text-rail-muted">

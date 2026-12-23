@@ -50,21 +50,25 @@ export function McpSetupDialog({
   const readOnly = Boolean(me.user.read_only);
   const [client, setClient] = useState<"claude" | "cursor">("claude");
   const [dataDir, setDataDir] = useState("./vahak-data");
+  const [serverUrl, setServerUrl] = useState("");
   const [includeOrg, setIncludeOrg] = useState(false);
 
   const snippet = useMemo(() => {
     const args = includeOrg ? ["mcp", "--org-id", me.org.id] : ["mcp"];
+    if (serverUrl.trim()) {
+      args.push("--server-url", serverUrl.trim());
+    }
     const serverEntry = {
       command: "vahak",
       args,
       env: {
         VAHAK_DATA_DIR: dataDir.trim() || "./vahak-data",
-         PYTHONUTF8: "1",
-        PYTHONIOENCODING: "utf-8"
+        PYTHONUTF8: "1",
+        PYTHONIOENCODING: "utf-8",
       },
     };
     return JSON.stringify({ mcpServers: { vahak: serverEntry } }, null, 2);
-  }, [dataDir, includeOrg, me.org.id]);
+  }, [dataDir, includeOrg, me.org.id, serverUrl]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -111,7 +115,25 @@ export function McpSetupDialog({
 
         <div className="grid gap-3 sm:grid-cols-2">
           <div className="flex flex-col gap-1.5">
-            <Label htmlFor="mcp-data-dir">VAHAK_DATA_DIR path</Label>
+            <div className="flex items-center justify-between gap-2">
+              <Label htmlFor="mcp-data-dir">VAHAK_DATA_DIR path</Label>
+              <div className="flex gap-1">
+                <button
+                  type="button"
+                  onClick={() => setDataDir("./vahak-data")}
+                  className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  Local
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDataDir("/var/lib/vahak")}
+                  className="rounded border border-border px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground"
+                >
+                  systemd
+                </button>
+              </div>
+            </div>
             <Input
               id="mcp-data-dir"
               value={dataDir}
@@ -119,9 +141,19 @@ export function McpSetupDialog({
               placeholder="/var/lib/vahak"
             />
           </div>
-          <label className="flex items-center gap-2 pt-5 text-sm">
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="mcp-server-url">Coordinator URL (optional nudge)</Label>
+            <Input
+              id="mcp-server-url"
+              value={serverUrl}
+              onChange={(e) => setServerUrl(e.target.value)}
+              placeholder="http://127.0.0.1:8000"
+            />
+          </div>
+          <label className="flex items-center gap-2 text-sm sm:col-span-2">
             <Checkbox checked={includeOrg} onCheckedChange={(v) => setIncludeOrg(v === true)} />
-            Pin <code>--org-id</code> ({me.org.id.slice(0, 8)})
+            Pin <code>--org-id</code> ({me.org.id.slice(0, 8)}) · or send authenticated JSON-RPC directly to{" "}
+            <code>POST /api/mcp</code>
           </label>
         </div>
 

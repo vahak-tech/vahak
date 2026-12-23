@@ -174,7 +174,7 @@ export function Storage() {
           )}
 
           {pane === "exports" && (
-            <Section title="Exports" description="ZIP or JSONL archives assembled from offloaded pages.">
+            <Section title="Exports" description="ZIP, JSONL, or CSV archives assembled from offloaded or relayed pages.">
               {data.exports.length === 0 ? (
                 <p className="text-sm text-muted-foreground">
                   No exports yet. Create one from a job's Fetched tab or a source detail screen.
@@ -208,7 +208,21 @@ export function Storage() {
                             shortHash(e.id)
                           )}
                         </TableCell>
-                        <TableCell className="uppercase">{e.format}</TableCell>
+                        <TableCell>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="uppercase">{e.format}</span>
+                            {e.changed_only && (
+                              <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                                changed only
+                              </span>
+                            )}
+                            {e.unwrap_json && (
+                              <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+                                unwrapped
+                              </span>
+                            )}
+                          </div>
+                        </TableCell>
                         <TableCell>
                           <StatusBadge value={e.status} />
                           {e.error && <span className="ml-2 text-xs text-bad">{e.error}</span>}

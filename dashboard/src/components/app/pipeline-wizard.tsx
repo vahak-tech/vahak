@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { ArrowLeft, ArrowRight, Check, Rss, Sparkles } from "lucide-react";
 import { CopyButton } from "@/components/app/helpers";
+import { ParamsForm } from "@/components/app/params-form";
 import { mergeUrlLines, SeedImporterDialog } from "@/components/app/seed-importer";
 import { BlockPolicyField } from "@/components/app/source-fields";
 import { StatusBadge } from "@/components/app/status";
@@ -85,6 +86,7 @@ export function PipelineWizardDialog({
 
   // Step 2: Script & Recipe
   const [bundleId, setBundleId] = useState<string>("none");
+  const [params, setParams] = useState<Record<string, unknown>>({});
 
   // Step 3: Seeds & Cadence
   const [urlsText, setUrlsText] = useState("");
@@ -118,6 +120,7 @@ export function PipelineWizardDialog({
       setPolicy("auto");
       setIntervalMs("2000");
       setBundleId(bundles[0]?.id ?? "none");
+      setParams({});
       setUrlsText("");
       setExecMode("job");
       setStartNow(true);
@@ -134,6 +137,8 @@ export function PipelineWizardDialog({
       setAlertUrl("");
     }
   }, [open, bundles]);
+
+  const selectedBundle = bundles.find((b) => b.id === bundleId) ?? null;
 
   const parsedUrls = urlsText
     .split("\n")
@@ -162,6 +167,12 @@ export function PipelineWizardDialog({
         setProblems(probs);
         return false;
       }
+    }
+    if (current === 2 && execMode === "job" && bundleId === "none" && parsedUrls.length > 0) {
+      setProblems([
+        "Select a signed bundle in Step 2 to run these URLs as a job, or clear the seed URLs to save the source only.",
+      ]);
+      return false;
     }
     if (current === 2 && execMode === "schedule" && scheduledLicensed && parsedUrls.length === 0) {
       setProblems(["Add at least one seed URL for a recurring schedule."]);
@@ -196,7 +207,7 @@ export function PipelineWizardDialog({
       }
 
       if (bundleId !== "none") {
-        await api("PATCH", `/sources/${createdSource.id}`, { bundle_id: bundleId });
+        await api("PATCH", `/sources/${createdSource.id}`, { bundle_id: bundleId, params });
       }
 
       if (alertsLicensed && createAlert && alertUrl.trim()) {
@@ -218,6 +229,7 @@ export function PipelineWizardDialog({
           interval_seconds: schedKind === "interval" ? Math.max(60, Number(intervalSec) || 3600) : null,
           timezone: timezone.trim() || "UTC",
           urls: parsedUrls,
+          parameters: params,
           on_complete_export_format: exportFmt !== "none" ? exportFmt : null,
           on_complete_changed_only: changedOnly,
           on_complete_unwrap_json: unwrapJson,
@@ -236,6 +248,7 @@ export function PipelineWizardDialog({
           source_id: createdSource.id,
           urls: parsedUrls,
           start: startNow,
+          parameters: params,
           ...(exportFmt !== "none"
             ? {
                 on_complete_export_format: exportFmt,
@@ -340,7 +353,16 @@ export function PipelineWizardDialog({
           <div className="grid gap-4">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="wiz-bundle">Signed script bundle</Label>
-              <Select items={bundleItems} value={bundleId} onValueChange={(v) => v && setBundleId(v)}>
+              <Select
+                items={bundleItems}
+                value={bundleId}
+                onValueChange={(v) => {
+                  if (v) {
+                    setBundleId(v);
+                    setParams({});
+                  }
+                }}
+              >
                 <SelectTrigger id="wiz-bundle">
                   <SelectValue />
                 </SelectTrigger>
@@ -355,7 +377,8 @@ export function PipelineWizardDialog({
               </Select>
               {bundles.length === 0 && (
                 <p className="text-xs text-muted-foreground">
-                  No signed bundles uploaded yet. Use a starter recipe below, run <code>vahak bundle sign .</code>, and upload on{" "}
+                  No signed bundles uploaded yet. Use a starter recipe below, run <code>vahak bundle push .</code>{" "}
+                  (or <code>vahak bundle sign .</code>), and manage scripts on{" "}
                   <Link to="/bundles" onClick={() => onOpenChange(false)} className="underline underline-offset-4">
                     Bundles
                   </Link>
@@ -363,6 +386,17 @@ export function PipelineWizardDialog({
                 </p>
               )}
             </div>
+
+            {selectedBundle && (
+              <div className="space-y-1.5 rounded-md border border-border p-3">
+                <Label>Run parameters (optional)</Label>
+                <ParamsForm
+                  schema={selectedBundle.manifest.parameters_schema}
+                  value={params}
+                  onChange={setParams}
+                />
+              </div>
+            )}
 
             {recipes.length > 0 && (
               <div className="space-y-2">
@@ -507,7 +541,12 @@ export function PipelineWizardDialog({
               <div className="flex flex-col gap-1.5">
                 <Label htmlFor="wiz-export">Auto-export on finish</Label>
                 <Select
-                  items={{ none: "Off", jsonl: "JSONL archive", zip: "ZIP archive" }}
+                  items={{
+                    none: "Off",
+                    jsonl: "JSONL archive",
+                    zip: "ZIP archive",
+                    csv: "CSV spreadsheet",
+                  }}
                   value={exportFmt}
                   onValueChange={(v) => v && setExportFmt(v)}
                 >
@@ -537,6 +576,10 @@ export function PipelineWizardDialog({
                   <div className="flex flex-col gap-1.5">
                     <Label htmlFor="wiz-fanout">Regional routing</Label>
                     <Select
+                      items={{
+                        any_one: "Any matching node",
+                        per_tag: "Per tag fan-out (matrix)",
+                      }}
                       value={fanoutMode}
                       onValueChange={(v) => setFanoutMode((v as "any_one" | "per_tag") || "any_one")}
                     >

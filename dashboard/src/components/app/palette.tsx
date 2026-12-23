@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ComponentType } from "react";
 import { useNavigate } from "react-router";
-import { Search } from "lucide-react";
+import { Globe, ListChecks, Monitor, PackageCheck, Search } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
 import { api, type Bundle, type Device, type Job, type Source } from "@/lib/api";
@@ -9,7 +9,15 @@ import { cn, shortHash } from "@/lib/utils";
 
 export type Screen = { to: string; label: string; icon: ComponentType<{ className?: string }>; key: string };
 
-type Result = { id: string; group: string; label: string; hint?: string; to: string };
+type Result = {
+  id: string;
+  group: string;
+  label: string;
+  hint?: string;
+  searchText?: string;
+  icon: ComponentType<{ className?: string }>;
+  to: string;
+};
 
 const typing = (target: EventTarget | null) =>
   target instanceof HTMLElement && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName));
@@ -67,17 +75,54 @@ export function CommandPalette({ screens }: { screens: Screen[] }) {
       group: "Screens",
       label: s.label,
       hint: `g ${s.key}`,
+      icon: s.icon,
       to: s.to,
     }));
     if (data) {
-      for (const j of data.jobs)
-        all.push({ id: `job:${j.id}`, group: "Jobs", label: j.source_name, hint: `${j.status.replaceAll("_", " ")} · ${j.id.slice(0, 8)}`, to: `/jobs/${j.id}` });
+      for (const j of data.jobs) {
+        const customName = j.name?.trim();
+        const hintParts = [
+          customName ? j.source_name : null,
+          j.status.replaceAll("_", " "),
+          `#${j.id.slice(0, 8)}`,
+        ].filter(Boolean);
+        all.push({
+          id: `job:${j.id}`,
+          group: "Jobs",
+          label: customName || j.source_name,
+          hint: hintParts.join(" · "),
+          searchText: `${j.source_name} ${j.first_target_url ?? ""} ${j.id}`,
+          icon: ListChecks,
+          to: `/jobs/${j.id}`,
+        });
+      }
       for (const s of data.sources)
-        all.push({ id: `source:${s.id}`, group: "Sources", label: s.name, hint: s.base_url, to: `/sources/${s.id}` });
+        all.push({
+          id: `source:${s.id}`,
+          group: "Sources",
+          label: s.name,
+          hint: s.base_url,
+          icon: Globe,
+          to: `/sources/${s.id}`,
+        });
       for (const d of data.devices)
-        all.push({ id: `device:${d.id}`, group: "Devices", label: d.name, hint: d.online ? "online" : "offline", to: `/devices/${d.id}` });
+        all.push({
+          id: `device:${d.id}`,
+          group: "Devices",
+          label: d.name,
+          hint: `${d.online ? "online" : "offline"}${d.tags?.length ? ` · ${d.tags.join(", ")}` : ""}`,
+          icon: Monitor,
+          to: `/devices/${d.id}`,
+        });
       for (const b of data.bundles)
-        all.push({ id: `bundle:${b.id}`, group: "Bundles", label: b.name, hint: `v${b.version} · ${shortHash(b.sha256, 8)}`, to: `/bundles/${b.id}` });
+        all.push({
+          id: `bundle:${b.id}`,
+          group: "Bundles",
+          label: b.name,
+          hint: `v${b.version} · ${shortHash(b.sha256, 8)}`,
+          icon: PackageCheck,
+          to: `/bundles/${b.id}`,
+        });
     }
     const q = text.trim().toLowerCase();
     if (!q) return all.filter((r) => r.group === "Screens" || all.filter((x) => x.group === r.group).indexOf(r) < 4);
@@ -85,7 +130,7 @@ export function CommandPalette({ screens }: { screens: Screen[] }) {
       const label = r.label.toLowerCase();
       if (label.startsWith(q)) return 0;
       if (label.includes(q)) return 1;
-      return `${r.hint ?? ""} ${r.id}`.toLowerCase().includes(q) ? 2 : 9;
+      return `${r.hint ?? ""} ${r.searchText ?? ""} ${r.id}`.toLowerCase().includes(q) ? 2 : 9;
     };
     return all
       .map((r) => [score(r), r] as const)
@@ -174,10 +219,11 @@ export function CommandPalette({ screens }: { screens: Screen[] }) {
                     onMouseMove={() => setAt(i)}
                     onClick={() => go(r)}
                     className={cn(
-                      "flex cursor-pointer items-baseline gap-3 rounded-md px-3 py-2",
+                      "flex cursor-pointer items-center gap-2.5 rounded-md px-3 py-2",
                       i === at && "bg-accent text-accent-foreground",
                     )}
                   >
+                    <r.icon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
                     <span className="truncate font-medium">{r.label}</span>
                     {r.hint && <span className="ml-auto truncate text-xs text-muted-foreground">{r.hint}</span>}
                   </div>

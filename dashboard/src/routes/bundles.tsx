@@ -43,6 +43,7 @@ export function ExpiryBadge({ value }: { value: string | null }) {
 export function Bundles() {
   const { me } = useSession();
   const [adding, setAdding] = useState(false);
+  const [search, setSearch] = useState("");
   const [activeRecipe, setActiveRecipe] = useState<BundleRecipe | null>(null);
   const { data, error, loading, reload } = useQuery("bundles", () => api<{ bundles: Bundle[] }>("GET", "/bundles"), {
     on: isType("bundle", "source"),
@@ -53,6 +54,16 @@ export function Bundles() {
   );
   const bundles = data?.bundles ?? [];
   const recipes = recipesData?.recipes ?? [];
+  const q = search.trim().toLowerCase();
+  const shownBundles = q
+    ? bundles.filter(
+        (b) =>
+          b.name.toLowerCase().includes(q) ||
+          b.sha256.toLowerCase().includes(q) ||
+          b.manifest.entrypoint.toLowerCase().includes(q) ||
+          b.manifest.allowed_hosts.some((h) => h.toLowerCase().includes(q)),
+      )
+    : bundles;
 
   return (
     <>
@@ -88,62 +99,81 @@ export function Bundles() {
         <LoadingRows />
       ) : data && bundles.length === 0 ? (
         <EmptyState title="No bundles yet">
-          Make one with <code>vahak bundle sign FOLDER</code>, then add the archive and its signature
-          here.
+          Scaffold a recipe with <code>vahak bundle init &lt;template&gt;</code>, then run{" "}
+          <code>vahak bundle push FOLDER</code> (or <code>vahak bundle sign FOLDER</code> for offline signing).
         </EmptyState>
       ) : (
         data && (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Bundle</TableHead>
-                <TableHead>Entry point</TableHead>
-                <TableHead>May reach</TableHead>
-                <TableHead>Limits</TableHead>
-                <TableHead>Signature</TableHead>
-                <TableHead>Added</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {bundles.map((b) => (
-                <TableRow key={b.id}>
-                  <TableCell>
-                    <Link to={`/bundles/${b.id}`} className="font-medium underline-offset-4 hover:underline">
-                      {b.name} v{b.version}
-                    </Link>
-                    <div className="text-xs text-muted-foreground">{bytes(b.size_bytes)}</div>
-                  </TableCell>
-                  <TableCell className="mono">{b.manifest.entrypoint}</TableCell>
-                  <TableCell>
-                    {b.manifest.allowed_hosts.length === 0
-                      ? "source host only"
-                      : b.manifest.allowed_hosts.length === 1
-                        ? b.manifest.allowed_hosts[0]
-                        : `${b.manifest.allowed_hosts[0]} and ${b.manifest.allowed_hosts.length - 1} more`}
-                  </TableCell>
-                  <TableCell className="text-sm whitespace-normal">
-                    {b.manifest.limits.memory_mb} MB, {b.manifest.limits.timeout_s} s
-                  </TableCell>
-                  <TableCell>
-                    <span className="flex flex-wrap items-center gap-1.5">
-                      <ExpiryBadge value={b.expires_at} />
-                      {me.pilot_key_fingerprint && b.signing_key_fingerprint !== me.pilot_key_fingerprint && (
-                        <StatusBadge value="failed" label="other key" />
-                      )}
-                    </span>
-                  </TableCell>
-                  <TableCell>
-                    <Ago value={b.created_at} />
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+          <>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-base font-semibold">
+                Uploaded bundles ({shownBundles.length}
+                {q ? ` of ${bundles.length}` : ""})
+              </h2>
+              <Input
+                aria-label="Filter bundles by name, entrypoint, host, or hash"
+                placeholder="Filter bundles"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="h-8 w-52 text-xs"
+              />
+            </div>
+            {shownBundles.length === 0 ? (
+              <p className="mb-6 text-sm text-muted-foreground">No bundles match “{search}”.</p>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Bundle</TableHead>
+                    <TableHead>Entry point</TableHead>
+                    <TableHead>May reach</TableHead>
+                    <TableHead>Limits</TableHead>
+                    <TableHead>Signature</TableHead>
+                    <TableHead>Added</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {shownBundles.map((b) => (
+                    <TableRow key={b.id}>
+                      <TableCell>
+                        <Link to={`/bundles/${b.id}`} className="font-medium underline-offset-4 hover:underline">
+                          {b.name} v{b.version}
+                        </Link>
+                        <div className="text-xs text-muted-foreground">{bytes(b.size_bytes)}</div>
+                      </TableCell>
+                      <TableCell className="mono">{b.manifest.entrypoint}</TableCell>
+                      <TableCell>
+                        {b.manifest.allowed_hosts.length === 0
+                          ? "source host only"
+                          : b.manifest.allowed_hosts.length === 1
+                            ? b.manifest.allowed_hosts[0]
+                            : `${b.manifest.allowed_hosts[0]} and ${b.manifest.allowed_hosts.length - 1} more`}
+                      </TableCell>
+                      <TableCell className="text-sm whitespace-normal">
+                        {b.manifest.limits.memory_mb} MB, {b.manifest.limits.timeout_s} s
+                      </TableCell>
+                      <TableCell>
+                        <span className="flex flex-wrap items-center gap-1.5">
+                          <ExpiryBadge value={b.expires_at} />
+                          {me.pilot_key_fingerprint && b.signing_key_fingerprint !== me.pilot_key_fingerprint && (
+                            <StatusBadge value="failed" label="other key" />
+                          )}
+                        </span>
+                      </TableCell>
+                      <TableCell>
+                        <Ago value={b.created_at} />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </>
         )
       )}
       <Section
         title="Starter Recipes"
-        description="Official templates compatible with every Vahan 0.1.0 node. Initialize locally with `vahak bundle init <template>`, customize, then sign and upload."
+        description="Official templates compatible with Vahan 0.3+ nodes. Initialize locally with `vahak bundle init <template>`, dry-run with `vahan sandbox test`, then run `vahak bundle push <folder>`."
       >
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           {recipes.map((recipe) => (

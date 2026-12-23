@@ -36,6 +36,7 @@ export function Sources() {
   const readOnly = useReadOnly();
   const [adding, setAdding] = useState(false);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [search, setSearch] = useState("");
   const { data, error, loading, reload } = useQuery(
     "sources",
     async () => {
@@ -54,6 +55,16 @@ export function Sources() {
     const found = data?.bundles.find((b) => b.id === source.instruction!.bundle_id);
     return found ? `${found.name} v${found.version}` : `v${source.instruction.version}`;
   };
+  const q = search.trim().toLowerCase();
+  const shown = q
+    ? sources.filter(
+        (s) =>
+          s.name.toLowerCase().includes(q) ||
+          s.base_url.toLowerCase().includes(q) ||
+          (bundleName(s) ?? "").toLowerCase().includes(q) ||
+          (s.target_tags ?? []).some((t) => t.toLowerCase().includes(q)),
+      )
+    : sources;
 
   return (
     <>
@@ -89,18 +100,36 @@ export function Sources() {
         </EmptyState>
       ) : (
         data && (
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Source</TableHead>
-                <TableHead>Script</TableHead>
-                <TableHead>Politeness</TableHead>
-                <TableHead>Last run</TableHead>
-                <TableHead className="text-right">Runs</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {sources.map((source) => (
+          <>
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-muted-foreground">
+                Showing {shown.length} of {sources.length} {sources.length === 1 ? "source" : "sources"}
+              </span>
+              <Input
+                aria-label="Search sources, URLs, scripts, or tags"
+                placeholder="Search sources, URLs, or tags"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="h-8 w-56 text-xs"
+              />
+            </div>
+            {shown.length === 0 ? (
+              <EmptyState title="No sources match this filter">
+                Try clearing your search or checking a different tag.
+              </EmptyState>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Source</TableHead>
+                    <TableHead>Script</TableHead>
+                    <TableHead>Politeness</TableHead>
+                    <TableHead>Last run</TableHead>
+                    <TableHead className="text-right">Runs</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {shown.map((source) => (
                 <TableRow key={source.id}>
                   <TableCell className="max-w-72">
                     <Link to={`/sources/${source.id}`} className="font-medium underline-offset-4 hover:underline">
@@ -148,6 +177,8 @@ export function Sources() {
               ))}
             </TableBody>
           </Table>
+            )}
+          </>
         )
       )}
       <NewSourceDialog open={adding} onOpenChange={setAdding} />

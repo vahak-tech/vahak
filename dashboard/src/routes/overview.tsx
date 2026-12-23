@@ -1,6 +1,7 @@
 import { Link } from "react-router";
-import { CheckCircle2, ChevronRight, TriangleAlert } from "lucide-react";
+import { CheckCircle2, ChevronRight, Circle, TriangleAlert } from "lucide-react";
 import { Ago } from "@/components/app/helpers";
+import { JobRowIdentity } from "@/components/app/job-identity";
 import { ErrorState, Figure, LoadingRows, PageHeader, Section } from "@/components/app/page";
 import { StatusBadge } from "@/components/app/status";
 import { CountBar } from "@/components/app/visuals";
@@ -163,6 +164,44 @@ export function Overview() {
       action: "Read",
     });
 
+  const needsOnboarding =
+    !me.pilot_key_fingerprint ||
+    paired.length === 0 ||
+    bundles.length === 0 ||
+    sources.length === 0 ||
+    jobs.length === 0;
+
+  const setupSteps = [
+    {
+      done: Boolean(me.pilot_key_fingerprint),
+      label: "Signing key configured",
+      hint: "Run `vahak keys generate` (or `vahak keys install`) on the server.",
+      to: "/bundles",
+      cta: "View key",
+    },
+    {
+      done: paired.length > 0,
+      label: "Pair a Vahan worker",
+      hint: "Generate a pairing code and run `vahan pair` on a worker host.",
+      to: "/devices",
+      cta: "Add device",
+    },
+    {
+      done: bundles.length > 0,
+      label: "Upload or push a signed bundle",
+      hint: "Scaffold a starter recipe (`vahak bundle init`) and push (`vahak bundle push`).",
+      to: "/bundles",
+      cta: "Browse recipes",
+    },
+    {
+      done: sources.length > 0 && jobs.length > 0,
+      label: "Create a Source & run your first job",
+      hint: "Connect a site URL to a bundle, import seeds, and launch a run.",
+      to: "/sources",
+      cta: "Go to sources",
+    },
+  ];
+
   return (
     <>
       <PageHeader
@@ -170,37 +209,81 @@ export function Overview() {
         description={`${me.org.name}. What is running, what is waiting on you, and what changed.`}
       />
 
-      <section aria-labelledby="attention" className="mb-8">
-        <h2 id="attention" className="mb-3 text-base font-semibold">
-          {items.length === 0 ? "Nothing needs a look" : `${items.length} ${items.length === 1 ? "thing needs" : "things need"} a look`}
-        </h2>
-        {items.length === 0 ? (
-          <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <CheckCircle2 aria-hidden className="size-4 text-good" />
-            Devices are healthy, no site is holding anything back, and no job is waiting on you.
-          </p>
-        ) : (
+      {needsOnboarding && (
+        <section aria-labelledby="onboarding" className="mb-8">
+          <div className="mb-3 flex items-baseline justify-between gap-2">
+            <h2 id="onboarding" className="text-base font-semibold">
+              Get started
+            </h2>
+            <span className="text-xs text-muted-foreground">
+              {setupSteps.filter((s) => s.done).length} of {setupSteps.length} complete
+            </span>
+          </div>
           <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
-            {items.map((item) => (
-              <li key={item.key}>
+            {setupSteps.map((step) => (
+              <li key={step.label}>
                 <Link
-                  to={item.to}
+                  to={step.to}
                   className="flex items-center gap-3 bg-card px-4 py-3 text-sm transition-colors hover:bg-accent"
                 >
-                  <TriangleAlert
-                    aria-hidden
-                    className={cn("size-4 shrink-0", item.tone === "bad" ? "text-bad" : "text-warn")}
-                  />
-                  <span className="flex-1">{item.text}</span>
-                  <span className="flex items-center gap-1 text-muted-foreground">
-                    {item.action} <ChevronRight aria-hidden className="size-4" />
-                  </span>
+                  {step.done ? (
+                    <CheckCircle2 aria-hidden className="size-4 shrink-0 text-good" />
+                  ) : (
+                    <Circle aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <div className={cn("font-medium", step.done && "text-muted-foreground line-through")}>
+                      {step.label}
+                    </div>
+                    {!step.done && <div className="text-xs text-muted-foreground">{step.hint}</div>}
+                  </div>
+                  {!step.done && (
+                    <span className="flex shrink-0 items-center gap-1 text-xs text-muted-foreground">
+                      {step.cta} <ChevronRight aria-hidden className="size-3.5" />
+                    </span>
+                  )}
                 </Link>
               </li>
             ))}
           </ul>
-        )}
-      </section>
+        </section>
+      )}
+
+      {(!needsOnboarding || items.length > 0) && (
+        <section aria-labelledby="attention" className="mb-8">
+          <h2 id="attention" className="mb-3 text-base font-semibold">
+            {items.length === 0
+              ? "Nothing needs a look"
+              : `${items.length} ${items.length === 1 ? "thing needs" : "things need"} a look`}
+          </h2>
+          {items.length === 0 ? (
+            <p className="flex items-center gap-2 text-sm text-muted-foreground">
+              <CheckCircle2 aria-hidden className="size-4 text-good" />
+              Devices are healthy, no site is holding anything back, and no job is waiting on you.
+            </p>
+          ) : (
+            <ul className="divide-y divide-border overflow-hidden rounded-lg border border-border">
+              {items.map((item) => (
+                <li key={item.key}>
+                  <Link
+                    to={item.to}
+                    className="flex items-center gap-3 bg-card px-4 py-3 text-sm transition-colors hover:bg-accent"
+                  >
+                    <TriangleAlert
+                      aria-hidden
+                      className={cn("size-4 shrink-0", item.tone === "bad" ? "text-bad" : "text-warn")}
+                    />
+                    <span className="flex-1">{item.text}</span>
+                    <span className="flex items-center gap-1 text-muted-foreground">
+                      {item.action} <ChevronRight aria-hidden className="size-4" />
+                    </span>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      )}
 
       <div className="mb-8 grid grid-cols-2 gap-x-8 gap-y-6 border-y border-border py-6 lg:grid-cols-4">
         <Figure
@@ -269,10 +352,8 @@ export function Overview() {
             <TableBody>
               {jobs.slice(0, 6).map((job) => (
                 <TableRow key={job.id}>
-                  <TableCell>
-                    <Link to={`/jobs/${job.id}`} className="font-medium underline-offset-4 hover:underline">
-                      {job.source_name}
-                    </Link>
+                  <TableCell className="whitespace-normal">
+                    <JobRowIdentity job={job} showSource />
                   </TableCell>
                   <TableCell>
                     <StatusBadge value={job.status} />

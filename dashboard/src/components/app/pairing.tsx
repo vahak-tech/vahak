@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router";
-import { MoreHorizontal, Pause, Play, Trash2 } from "lucide-react";
+import { AlertTriangle, MoreHorizontal, Pause, Play, Trash2 } from "lucide-react";
+import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -28,7 +29,12 @@ import { Confirm, CopyButton } from "./helpers";
 export function IssuedCodeDialog({ issued, onClose }: { issued: IssuedCode | null; onClose: () => void }) {
   const { me } = useSession();
   const server = typeof window === "undefined" ? "" : window.location.origin;
-  const command = issued ? `vahan pair ${server} --code ${issued.code}` : "";
+  const fp = me.pilot_key_fingerprint;
+  const command = issued
+    ? fp
+      ? `vahan pair ${server} --code ${issued.code} --expect-fingerprint ${fp}`
+      : `vahan pair ${server} --code ${issued.code}`
+    : "";
   return (
     <Dialog open={issued !== null} onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-lg">
@@ -44,6 +50,17 @@ export function IssuedCodeDialog({ issued, onClose }: { issued: IssuedCode | nul
                 {issued.send_to ? ` Send it to ${issued.send_to}.` : ""}
               </DialogDescription>
             </DialogHeader>
+            {!fp && (
+              <Alert variant="warn">
+                <AlertTriangle />
+                <AlertTitle>No signing key installed yet</AlertTitle>
+                <AlertDescription>
+                  This server has no pilot key, so a worker paired right now cannot run scripts until
+                  you run <code>vahak keys generate</code> (or <code>vahak keys install</code>) and
+                  re-pair.
+                </AlertDescription>
+              </Alert>
+            )}
             <p className="rounded-lg bg-muted px-4 py-3 text-center font-mono text-3xl tracking-[0.2em] select-all">
               {issued.code}
             </p>
@@ -54,16 +71,16 @@ export function IssuedCodeDialog({ issued, onClose }: { issued: IssuedCode | nul
                 <CopyButton text={command} label="Copy command" />
               </div>
             </div>
-            {me.pilot_key_fingerprint && (
+            {fp && (
               <div className="flex flex-col gap-1.5 text-sm">
                 <span className="font-medium">Your key fingerprint</span>
                 <p className="text-muted-foreground">
-                  Send it by a different route than the code, such as a call or another app. The
-                  device's owner compares it when pairing.
+                  Send it by a different route than the code, such as a call or another app, or
+                  include <code>--expect-fingerprint</code> above.
                 </p>
-                <code className="rounded-md bg-muted px-3 py-2 break-all">{me.pilot_key_fingerprint}</code>
+                <code className="rounded-md bg-muted px-3 py-2 break-all">{fp}</code>
                 <div>
-                  <CopyButton text={me.pilot_key_fingerprint} label="Copy fingerprint" />
+                  <CopyButton text={fp} label="Copy fingerprint" />
                 </div>
               </div>
             )}

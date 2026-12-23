@@ -397,6 +397,10 @@ function Targets({
     () => (filter === "all" ? job.targets : job.targets.filter((t) => t.status === filter)),
     [job.targets, filter],
   );
+  const visibleTargets = shown.slice(0, 500);
+  const selectableVisible = visibleTargets.filter((t) => ["failed", "blocked"].includes(t.status));
+  const allSelectablePicked =
+    selectableVisible.length > 0 && selectableVisible.every((t) => picked.has(t.id));
   const retryable = [...picked].filter((id) => ["failed", "blocked"].includes(job.targets.find((t) => t.id === id)?.status ?? ""));
   const failed = job.counts.failed ?? 0;
   const blocked = job.counts.blocked ?? 0;
@@ -502,44 +506,68 @@ function Targets({
       )}
 
       {viewMode === "matrix" && hasTaggedTargets ? (
-        <div className="overflow-x-auto rounded-md border">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>URL</TableHead>
-                {matrixData.tags.map((tag) => (
-                  <TableHead key={tag} className="font-mono text-xs">
-                    {tag}
-                  </TableHead>
-                ))}
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {matrixData.urls.slice(0, 200).map((url) => (
-                <TableRow key={url}>
-                  <TableCell className="max-w-sm truncate font-mono text-xs" title={url}>
-                    {url}
-                  </TableCell>
-                  {matrixData.tags.map((tag) => {
-                    const cell = matrixData.cell.get(`${url}\0${tag}`);
-                    return (
-                      <TableCell key={tag}>
-                        {cell ? <StatusBadge value={cell.status} /> : <span className="text-muted-foreground">—</span>}
-                      </TableCell>
-                    );
-                  })}
+        <>
+          <div className="overflow-x-auto rounded-md border">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>URL</TableHead>
+                  {matrixData.tags.map((tag) => (
+                    <TableHead key={tag} className="font-mono text-xs">
+                      {tag}
+                    </TableHead>
+                  ))}
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-        </div>
+              </TableHeader>
+              <TableBody>
+                {matrixData.urls.slice(0, 200).map((url) => (
+                  <TableRow key={url}>
+                    <TableCell className="max-w-sm truncate font-mono text-xs" title={url}>
+                      {url}
+                    </TableCell>
+                    {matrixData.tags.map((tag) => {
+                      const cell = matrixData.cell.get(`${url}\0${tag}`);
+                      return (
+                        <TableCell key={tag}>
+                          {cell ? <StatusBadge value={cell.status} /> : <span className="text-muted-foreground">—</span>}
+                        </TableCell>
+                      );
+                    })}
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+          {matrixData.urls.length > 200 && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Showing the first 200 of {matrixData.urls.length.toLocaleString()} URLs in matrix view.
+            </p>
+          )}
+        </>
       ) : shown.length === 0 ? (
         <p className="text-sm text-muted-foreground">No pages in this view.</p>
       ) : (
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead className="w-8" />
+              <TableHead className="w-8">
+                {selectableVisible.length > 0 && (
+                  <Checkbox
+                    aria-label="Select all failed or blocked pages"
+                    checked={allSelectablePicked}
+                    onCheckedChange={(on) => {
+                      setPicked((prev) => {
+                        const next = new Set(prev);
+                        for (const item of selectableVisible) {
+                          if (on) next.add(item.id);
+                          else next.delete(item.id);
+                        }
+                        return next;
+                      });
+                    }}
+                  />
+                )}
+              </TableHead>
               <TableHead>Page</TableHead>
               <TableHead>Status</TableHead>
               <TableHead className="text-right">Requests</TableHead>
@@ -548,7 +576,7 @@ function Targets({
             </TableRow>
           </TableHeader>
           <TableBody>
-            {shown.slice(0, 500).map((t: Target) => {
+            {visibleTargets.map((t: Target) => {
               const selectable = ["failed", "blocked"].includes(t.status);
               return (
                 <TableRow key={t.id}>
