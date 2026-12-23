@@ -186,11 +186,51 @@ if [[ -f /etc/vahak/vahak.env ]]; then
   chmod 0640 /etc/vahak/vahak.env
 fi
 
+if [[ -L /usr/local/bin/vahak || ! -e /usr/local/bin/vahak ]] || ! grep -q "VAHAK_ENV_FILE" /usr/local/bin/vahak 2>/dev/null; then
+  info "Installing /usr/local/bin/vahak wrapper (auto-loads /etc/vahak/vahak.env and runs as vahak)..."
+  rm -f /usr/local/bin/vahak
+  cat >/usr/local/bin/vahak <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+ENV_FILE="${VAHAK_ENV_FILE:-/etc/vahak/vahak.env}"
+VAHAK_BIN="/opt/vahak/bin/vahak"
+
+if [[ -z "${VAHAK_DATA_DIR:-}" && -f "${ENV_FILE}" ]]; then
+  if [[ ! -r "${ENV_FILE}" ]]; then
+    printf 'Vahak is installed as a system service (/var/lib/vahak).\n' >&2
+    printf 'Run with: sudo vahak %s\n' "$*" >&2
+    printf '(Or set VAHAK_DATA_DIR=./my-data for a separate local instance.)\n' >&2
+    exit 1
+  fi
+  while IFS='=' read -r k v; do
+    [[ -z "${k}" || "${k}" == \#* ]] && continue
+    if [[ -z "${!k+x}" ]]; then
+      export "${k}=${v}"
+    fi
+  done < "${ENV_FILE}"
+fi
+
+if [[ "${EUID}" -eq 0 ]] && id vahak >/dev/null 2>&1 && [[ "${VAHAK_DATA_DIR:-/var/lib/vahak}" == "/var/lib/vahak" ]]; then
+  export HOME="/var/lib/vahak"
+  if command -v runuser >/dev/null 2>&1; then
+    exec runuser -u vahak -- "${VAHAK_BIN}" "$@"
+  fi
+  exec sudo -E -u vahak "${VAHAK_BIN}" "$@"
+fi
+
+exec "${VAHAK_BIN}" "$@"
+EOF
+  chmod 0755 /usr/local/bin/vahak
+fi
+
 if [[ -n "${REPO_ROOT}" && -f "${REPO_ROOT}/deploy/backup.sh" ]]; then
   mkdir -p /opt/vahak/deploy
   install -m 0755 "${REPO_ROOT}/deploy/backup.sh" /opt/vahak/deploy/backup.sh
   install -m 0755 "${REPO_ROOT}/deploy/upgrade.sh" /opt/vahak/deploy/upgrade.sh
   install -m 0755 "${REPO_ROOT}/deploy/uninstall.sh" /opt/vahak/deploy/uninstall.sh
+  ln -sf /opt/vahak/deploy/upgrade.sh /usr/local/bin/vahak-upgrade
+  ln -sf /opt/vahak/deploy/uninstall.sh /usr/local/bin/vahak-uninstall
 fi
 
 info "Running database migrations as vahak user..."
