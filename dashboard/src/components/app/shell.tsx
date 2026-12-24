@@ -370,7 +370,7 @@ export function AppShell() {
                     className="h-7 px-2.5 text-xs"
                     render={
                       <a
-                        href={me.docs_url ?? "https://vahak.tech/docs"}
+                        href={me.docs_url ?? "https://vahak.tech/docs/"}
                         target="_blank"
                         rel="noopener noreferrer"
                       >

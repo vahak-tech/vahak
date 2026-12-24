@@ -184,7 +184,7 @@ async def test_read_only_privacy_redaction_and_live_vahan(
 
         me_data = (await demo.get("/api/me")).json()
         assert me_data["user"]["read_only"] is True
-        assert me_data["docs_url"] == "https://vahak.tech/docs"
+        assert me_data["docs_url"] == "https://vahak.tech/docs/"
         assert me_data["entitlements"]["email"] == views.DEMO_CONTACT
 
         lic_data = (await demo.get("/api/license")).json()

@@ -98,7 +98,7 @@ class Config:
     demo_mode: bool = False
     lock_pairing: bool = False
     demo_login_email: str | None = None
-    docs_url: str = "https://vahak.tech/docs"
+    docs_url: str = "https://vahak.tech/docs/"
     # Optional base URL of a running `vahak serve` instance for local CLI/MCP nudges.
     server_url: str | None = None
     # Loopback bind URL populated by `vahak serve` so local tools can discover its port.
@@ -164,7 +164,7 @@ class Config:
             "yes",
         )
         demo_login_email = os.environ.get("VAHAK_DEMO_LOGIN_EMAIL", "").strip().lower() or None
-        docs_url = os.environ.get("VAHAK_DOCS_URL", "").strip() or "https://vahak.tech/docs"
+        docs_url = os.environ.get("VAHAK_DOCS_URL", "").strip() or "https://vahak.tech/docs/"
         server_url = os.environ.get("VAHAK_SERVER_URL", "").strip() or None
         return cls(
             data_dir=Path(os.environ.get("VAHAK_DATA_DIR", "vahak-data")).resolve(),
